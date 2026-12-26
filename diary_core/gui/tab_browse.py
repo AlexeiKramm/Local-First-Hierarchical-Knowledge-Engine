@@ -14,10 +14,13 @@ Features:
 from __future__ import annotations
 
 import json
-import os
 import tkinter as tk
+from contextlib import closing
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+from diary_core.progress_manager import ProgressManager
+from mcp_server.db import get_db_connection
 
 from .app import DARK
 
@@ -176,7 +179,10 @@ class BrowseTab(ttk.Frame):
     # ── Load data ──────────────────────────────────────────────────────────
 
     def load_from_directory(self, directory: str):
-        """Load all summary JSON files from the given output directory."""
+        """Load all summaries from data/diary.db in the given folder.
+
+        A folder of JSON files, as written by early versions, works too.
+        """
         self._output_dir = directory
         self._reload()
 
@@ -186,9 +192,16 @@ class BrowseTab(ttk.Frame):
         self.tree.delete(*self.tree.get_children())
         self.entity_listbox.delete(0, tk.END)
 
-        # Build tree from files
         levels = ["year", "month", "week", "day"]
         all_summaries: dict[str, dict] = {}
+        folder = Path(self._output_dir)
+        db_path = next((p for p in (folder / "data" / "diary.db", folder / "diary.db") if p.exists()), None)
+        if db_path:
+            with closing(get_db_connection(db_path)) as conn:
+                progress = ProgressManager(conn)
+                for level in levels:
+                    for key, unit in progress.load_by_key(level).items():
+                        all_summaries[f"{level}::{key}"] = unit.to_dict()
 
         for level in levels:
             level_dir = Path(self._output_dir) / level
@@ -223,7 +236,8 @@ class BrowseTab(ttk.Frame):
         weeks: dict[str, str] = {}    # "YYYY-WXX" → tree_id
 
         # Insert in hierarchical order
-        for key, data in sorted(all_summaries.items()):
+        order = {"year": 0, "month": 1, "week": 2, "day": 3}
+        for key, data in sorted(all_summaries.items(), key=lambda kv: (order[kv[0].split("::")[0]], kv[0])):
             level, period = key.split("::", 1)
             label = self._tree_label(data, level, period)
 
@@ -236,9 +250,7 @@ class BrowseTab(ttk.Frame):
                 iid = self.tree.insert(parent, "end", iid=key, text=f"📆 {label}")
                 months[period[:7]] = iid
             elif level == "week":
-                # Find parent month: week key format "YYYY-WXX"
-                year_part = period[:4]
-                parent = months.get(year_part) or years.get(year_part, "")
+                parent = months.get(period[:7]) or years.get(period[:4], "")
                 iid = self.tree.insert(parent, "end", iid=key, text=f"🗓 {label}")
                 weeks[period] = iid
             elif level == "day":
@@ -396,7 +408,6 @@ class BrowseTab(ttk.Frame):
 
         from ..llm_client import LLMClient
         from ..summarizer import SummarizationConfig, Summarizer
-        from ..progress_manager import ProgressManager
 
         run_tab = self.app.run_tab
         client = LLMClient(
@@ -404,8 +415,7 @@ class BrowseTab(ttk.Frame):
             model_name=run_tab.model_var.get().strip(),
         )
         cfg = SummarizationConfig()
-        progress = ProgressManager(self._output_dir)
-        summarizer = Summarizer(client=client, progress=progress, config=cfg)
+        summarizer = Summarizer(client=client, config=cfg)
 
         entries = dossier_data.get("entries", [])
         if not entries:

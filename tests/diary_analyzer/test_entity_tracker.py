@@ -364,3 +364,14 @@ class TestErrorHandling:
 
     def test_entity_tracker_error_is_database_error(self):
         assert issubclass(EntityTrackerError, Exception)
+
+
+def test_model_calls_go_through_the_shared_client(tmp_path, monkeypatch):
+    """The former helper used a module it never imported, so every profile call failed."""
+    from diary_core import token_logger
+    from diary_core.entity_tracker import _call_llm
+    from tests.support.fake_llm import FakeLLM
+
+    monkeypatch.setitem(token_logger.log_api_call.__kwdefaults__, "log_path", tmp_path / "t.csv")
+    with FakeLLM(replies=["<think>x</think>A steady friendship."]) as fake:
+        assert _call_llm(fake.url, "fake", "system", "user") == "A steady friendship."

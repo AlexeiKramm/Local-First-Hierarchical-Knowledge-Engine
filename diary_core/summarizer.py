@@ -1,740 +1,456 @@
 """
 summarizer.py
 =============
-Core summarization engine.
+Builds prompts, calls the model and turns answers into SummaryUnit records.
 
-Supports:
-  Mode A — Isolated:         no context from other periods
-  Mode B — Historical:       prepends raw entries from previous N days as context
+This module does not decide *what* needs summarising (see ``staleness``) or in which
+order (see ``hierarchy_builder``). It has two entry points:
 
-The summarizer is unit-agnostic (works at day, week, month, year level).
-A pause_event (threading.Event) can be used to pause/resume from the GUI.
+  summarize_day()     raw entries of one day   -> day summary
+  summarize_rollup()  child summaries          -> week, month or year summary
 
-Concurrency:
-  summarize_days()          — synchronous, sequential (the safe default)
-  summarize_days_parallel() — async, uses asyncio.Semaphore to cap in-flight requests.
-                              All day-level prompts are independent (context = raw text,
-                              not previously generated summaries), so full parallelism
-                              is safe at the day level. Week/month/year remain sequential.
+Neither touches the database, so days can be summarised from several threads at once.
+
+Modes
+  isolated     the period on its own
+  historical   preceded by background from earlier periods
 """
 
 from __future__ import annotations
 
-import asyncio
-import threading
-from datetime import datetime
+import logging
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from typing import Callable, Optional
 
-from .input_loader import DayEntries
-from .llm_client import LLMClient
-from .progress_manager import ProgressManager
-from .prompt_templates import get_template
-from .schema import SummaryUnit
-from .token_estimator import estimate as estimate_tokens
+from .llm_client import LLMClient, LLMError, LLMResponse
+from .prompt_templates import (
+    DAY_NOTES_HEADER,
+    DAY_PART_NOTES,
+    GRANDCHILD_INTRO,
+    RETRY_REMINDER,
+    SYSTEM_PROMPT,
+    get_template,
+)
+from .response_parser import find_problems
+from .schema import DayEntries, RawEntry, SummaryUnit
+from .staleness import fingerprint_children, fingerprint_day
+from .token_estimator import CHARS_PER_TOKEN, estimate as estimate_tokens
 
-
-# ─────────────────────────────────────────────
-#  Summarization config
-# ─────────────────────────────────────────────
-
-class SummarizationConfig:
-    def __init__(
-        self,
-        mode: str = "isolated",           # "isolated" | "historical"
-        history_n: int = 3,               # Mode B: number of previous raw days as context
-        context_window: int = 262_144,
-        output_budget: int = 1024,
-        max_tokens: int = 1024,
-        temperature: float = 0.3,
-        output_format: str = "section",   # "section" | "json"
-        custom_templates: Optional[dict] = None,
-        concurrency: int = 1,             # 1 = sequential; >1 = parallel (day level only)
-        api_key: str = "",                # OpenRouter / cloud API key
-        inject_grandchild_data: bool = False,  # If True, data from 2 levels lower in hierarchy is injected into prompts
-    ):
-        self.mode = mode
-        self.history_n = history_n
-        self.context_window = context_window
-        self.output_budget = output_budget
-        self.max_tokens = max_tokens
-        self.temperature = temperature
-        self.output_format = output_format
-        self.custom_templates = custom_templates or {}
-        self.concurrency = concurrency
-        self.api_key = api_key
-        self.inject_grandchild_data = inject_grandchild_data
-
-    def template(self, key: str) -> str:
-        return self.custom_templates.get(key, get_template(key))
-
-
-# ─────────────────────────────────────────────
-#  Text assembly helpers
-# ─────────────────────────────────────────────
-
-def _format_summary_as_context(s: SummaryUnit) -> str:
-    """Format a SummaryUnit into a concise context block for higher-level rollups."""
-    lines = [f"[{s.period_start} — {s.period_end}]"]
-    if s.summary:
-        lines.append(f"Summary: {s.summary}")
-    if s.emotional_tone:
-        lines.append(f"Tone: {s.emotional_tone}")
-    if s.key_events:
-        lines.append(f"Events: {'; '.join(s.key_events)}")
-    if s.overall_vibe:
-        lines.append(f"Vibe: {s.overall_vibe}")
-    if s.peak_moment:
-        lines.append(f"Peak: {s.peak_moment}")
-    if s.narrative_threads:
-        lines.append(f"Threads: {s.narrative_threads.replace(chr(10), ' ')}")
-    if s.scalar_metrics:
-        lines.append(f"Metrics: {s.scalar_metrics.replace(chr(10), ' ')}")
-    if s.significant_delta:
-        lines.append(f"Delta: {s.significant_delta.replace(chr(10), ' ')}")
-    if s.physiological_flags:
-        lines.append(f"Physio: {s.physiological_flags.replace(chr(10), ' ')}")
-    if s.relational_map:
-        lines.append(f"Relations: {s.relational_map.replace(chr(10), ' ')}")
-    if s.avoidance_signals:
-        lines.append(f"Avoidance: {s.avoidance_signals.replace(chr(10), ' ')}")
-    if s.growth_markers:
-        lines.append(f"Growth: {s.growth_markers.replace(chr(10), ' ')}")
-    if s.coping_mechanisms:
-        lines.append(f"Coping: {s.coping_mechanisms.replace(chr(10), ' ')}")
-    if s.self_perception_snapshot:
-        lines.append(f"Self-perception: {s.self_perception_snapshot.replace(chr(10), ' ')}")
-    if s.values_in_tension:
-        lines.append(f"Values-tension: {s.values_in_tension.replace(chr(10), ' ')}")
-    if s.context_bridge:
-        lines.append(f"Bridge: {s.context_bridge.replace(chr(10), ' ')}")
-    return "\n".join(lines)
-
-
-# ─────────────────────────────────────────────
-#  Summarizer class
-# ─────────────────────────────────────────────
+logger = logging.getLogger(__name__)
 
 LogCallback = Callable[[str], None]
 
+# Kept free for the chat template and for error in the token estimate.
+SAFETY_TOKENS = 2000
+# An assistant reply is never shortened below this many characters.
+MIN_ASSISTANT_CHARS = 400
+SHORTENED_MARK = " [... chatbot reply shortened]"
+MAX_ATTEMPTS = 2
+
+# Fields copied one-to-one from the parsed answer to the SummaryUnit.
+_TEXT_FIELDS = (
+    "summary", "emotional_tone", "energy_level", "social_connectedness", "forward_momentum",
+    "overall_vibe", "time_of_day_texture", "peak_moment", "scalar_metrics", "narrative_threads",
+    "significant_delta", "physiological_flags", "relational_map", "entity_mentions",
+    "avoidance_signals", "growth_markers", "coping_mechanisms", "self_perception_snapshot",
+    "values_in_tension", "context_bridge",
+)
+
+# What a parent sees of a child, in order: (heading, attribute).
+_CONTEXT_FIELDS = (
+    ("Summary", "summary"), ("Tone", "emotional_tone"), ("Events", "key_events"),
+    ("Vibe", "overall_vibe"), ("Peak", "peak_moment"), ("Threads", "narrative_threads"),
+    ("Metrics", "scalar_metrics"), ("Delta", "significant_delta"), ("Physio", "physiological_flags"),
+    ("Relations", "relational_map"), ("Avoidance", "avoidance_signals"), ("Growth", "growth_markers"),
+    ("Coping", "coping_mechanisms"), ("Self-perception", "self_perception_snapshot"),
+    ("Values-tension", "values_in_tension"), ("Open questions", "questions_raised"),
+    ("Bridge", "context_bridge"),
+)
+# Background only has to show where things stood, so it gets the short version.
+_BRIEF_FIELDS = tuple(
+    pair for pair in _CONTEXT_FIELDS
+    if pair[1] in {"summary", "emotional_tone", "overall_vibe", "narrative_threads", "context_bridge"}
+)
+
+
+class SummaryQualityError(LLMError):
+    """The model answered, but the answer is not fit to be stored."""
+
+
+@dataclass
+class SummarizationConfig:
+    """Settings for one summarisation run.
+
+    Attributes:
+        mode: "isolated" or "historical".
+        history_n: Calendar days of raw text given as background to a day.
+        rollup_history_n: Earlier weeks, months or years given as background to a rollup.
+        history_roles: Whose messages are included in the background days. None means everyone.
+        context_window: The model's context size in tokens.
+        output_budget: Tokens reserved for the answer.
+        max_tokens: Limit sent to the model, thinking included.
+        temperature: Sampling temperature.
+        output_format: "section" or "json".
+        custom_templates: Template overrides by key.
+        concurrency: Day summaries requested at the same time.
+        api_key: Kept for callers that still pass it. The client holds the key.
+        inject_grandchild_data: Add material from two levels down to rollups.
+        refresh_legacy: Also redo older summaries that look outdated.
+    """
+
+    mode: str = "isolated"
+    history_n: int = 3
+    context_window: int = 262_144
+    output_budget: int = 1024
+    max_tokens: int = 1024
+    temperature: float = 0.3
+    output_format: str = "section"
+    custom_templates: dict[str, str] = field(default_factory=dict)
+    concurrency: int = 1
+    api_key: str = field(default="", repr=False)
+    inject_grandchild_data: bool = False
+    rollup_history_n: int = 3
+    history_roles: Optional[tuple[str, ...]] = None
+    refresh_legacy: bool = False
+
+    def __post_init__(self) -> None:
+        """Accept None for custom_templates and reject an impossible budget."""
+        self.custom_templates = self.custom_templates or {}
+        if self.prompt_budget <= 0:
+            raise ValueError(
+                f"context_window ({self.context_window}) must be larger than output_budget "
+                f"({self.output_budget}) plus {SAFETY_TOKENS} tokens of safety margin"
+            )
+
+    @property
+    def prompt_budget(self) -> int:
+        """Tokens available for the prompt."""
+        return self.context_window - self.output_budget - SAFETY_TOKENS
+
+    def template(self, key: str) -> str:
+        """Return the custom template for ``key``, or the built-in one."""
+        return self.custom_templates.get(key) or get_template(key)
+
+
+# ─────────────────────────────────────────────
+#  Text assembly
+# ─────────────────────────────────────────────
+
+def format_summary(unit: SummaryUnit, brief: bool = False) -> str:
+    """Render a summary as input for another prompt.
+
+    Args:
+        unit: The summary to render.
+        brief: Only the fields that show where things stood.
+    """
+    lines = [f"[{unit.period_start} — {unit.period_end}]"]
+    for heading, attribute in _BRIEF_FIELDS if brief else _CONTEXT_FIELDS:
+        value = getattr(unit, attribute)
+        if isinstance(value, list):
+            value = "\n".join(f"- {item}" for item in value)
+        if value:
+            lines.append(f"{heading}:{chr(10) if chr(10) in value else ' '}{value}")
+    return "\n".join(lines)
+
+
+def join_summaries(units: list[SummaryUnit], brief: bool = False) -> str:
+    """Render several summaries with a visible divider."""
+    return "\n\n---\n\n".join(format_summary(unit, brief) for unit in units)
+
+
+def shorten_assistant_replies(day: DayEntries, max_chars: int) -> DayEntries:
+    """Shorten chatbot replies evenly until the day fits in ``max_chars``.
+
+    The author's own messages are never touched. The result can still be too long
+    if those alone exceed the limit.
+    """
+    replies = [e for e in day.entries if e.role == "assistant"]
+    excess = len(day.combined_text) - max_chars
+    if excess <= 0 or not replies:
+        return day
+    # Lower a common cap until enough is saved. Long replies lose text first.
+    cap = max(len(e.text) for e in replies)
+    while excess > 0 and cap > MIN_ASSISTANT_CHARS:
+        cap = max(MIN_ASSISTANT_CHARS, int(cap * 0.8))
+        saved = sum(max(0, len(e.text) - cap - len(SHORTENED_MARK)) for e in replies)
+        excess = len(day.combined_text) - max_chars - saved
+
+    def shorten(entry: RawEntry) -> RawEntry:
+        if entry.role != "assistant" or len(entry.text) <= cap + len(SHORTENED_MARK):
+            return entry
+        return RawEntry(entry.date, entry.time, entry.source, entry.source_file,
+                        entry.text[:cap] + SHORTENED_MARK, entry.role)
+
+    return DayEntries(day.date, [shorten(e) for e in day.entries])
+
+
+def split_text(text: str, max_chars: int) -> list[str]:
+    """Split text into parts of at most ``max_chars``, at paragraph or line breaks if possible."""
+    parts = []
+    while len(text) > max_chars:
+        cut = max(text.rfind("\n\n", max_chars // 2, max_chars), text.rfind("\n", max_chars // 2, max_chars))
+        cut = cut if cut > 0 else max_chars
+        parts.append(text[:cut].strip())
+        text = text[cut:]
+    return [part for part in parts + [text.strip()] if part]
+
+
+# ─────────────────────────────────────────────
+#  Summarizer
+# ─────────────────────────────────────────────
 
 class Summarizer:
-    """
-    Orchestrates the summarization of a list of text units (days or weeks).
-
-    All modes operate on a pre-loaded list of 'source_units' — either DayEntries
-    (for the base unit) or SummaryUnit lists (for higher levels).
-    """
+    """Produces summaries from entries or from lower-level summaries."""
 
     def __init__(
         self,
         client: LLMClient,
-        progress: ProgressManager,
         config: SummarizationConfig,
         log: Optional[LogCallback] = None,
-        pause_event: Optional[threading.Event] = None,
-        stop_event: Optional[threading.Event] = None,
     ):
+        """Create a summarizer.
+
+        Args:
+            client: Where model calls go.
+            config: Run settings.
+            log: Receives progress messages for the person watching.
+        """
         self.client = client
-        self.progress = progress
         self.config = config
         self.log = log or (lambda msg: None)
-        self.pause_event = pause_event
-        self.stop_event = stop_event
 
-    def _wait_if_paused(self):
-        """Block until pause_event is cleared. Checks stop_event too."""
-        if self.pause_event:
-            while self.pause_event.is_set():
-                if self.stop_event and self.stop_event.is_set():
-                    return
-                import time
-                time.sleep(0.2)
+    # ── Days ───────────────────────────────────────────────────────────────
 
-    def _is_stopped(self) -> bool:
-        return bool(self.stop_event and self.stop_event.is_set())
+    def summarize_day(self, days: list[DayEntries], idx: int) -> SummaryUnit:
+        """Summarise ``days[idx]``, using the days before it as background.
 
-    # ── Day-level summarization (sequential) ──────────────────────────────
-
-    def summarize_days(
-        self,
-        days: list[DayEntries],
-        target_range: Optional[tuple[str, str]] = None,
-    ) -> tuple[list[SummaryUnit], set[str]]:
+        Raises:
+            LLMError: If the model is unavailable or gives no usable answer.
         """
-        Summarize a list of DayEntries sequentially (one at a time).
-        target_range: If set, only saves/appends units within this date range.
-        Context days before the range are generated silently as backfill if needed.
-        """
-        results: list[SummaryUnit] = []
-        new_day_keys: set[str] = set()
-        total = len(days)
-
-        target_total = total
-        if target_range:
-            target_total = sum(1 for d in days if target_range[0] <= d.date <= target_range[1])
-        processed_target_count = 0
-
-        start_idx = 0
-        end_date = None
-        if target_range:
-            start, end_date = target_range
-            for i, d in enumerate(days):
-                if d.date >= start:
-                    start_idx = i
-                    break
-            # Backfill: need history_n days before range start for context
-            start_idx = max(0, start_idx - self.config.history_n)
-
-        for idx, day in enumerate(days):
-            self._wait_if_paused()
-            if self._is_stopped():
-                self.log("⏹ Stop requested.")
-                break
-
-            key = day.date
-            if target_range:
-                if idx < start_idx:
-                    continue
-                if end_date and key > end_date:
-                    break
-
-            in_range = True
-            if target_range:
-                start, end = target_range
-                in_range = (start <= key <= end)
-
-            if self.progress.is_done("day", key):
-                self.log(f"  ↷ Skipping {key} (already done)")
-                existing = self.progress.load_unit("day", key)
-                if existing:
-                    results.append(existing)
-                if in_range:
-                    processed_target_count += 1
-                continue
-
-            if target_range and not in_range and key < target_range[0]:
-                self.log(f"  [Backfill] Generating missing context for {key}…")
-            elif in_range:
-                processed_target_count += 1
-                self.log(f"  [{processed_target_count}/{target_total}] Summarizing day {key}…")
-
-            summary, response = self._summarize_single_day(days_list=days, idx=idx)
-            path = self.progress.save_unit(summary)
-            if in_range:
-                tok_in = response.input_tokens if response.input_tokens is not None else "?"
-                tok_out = response.output_tokens if response.output_tokens is not None else "?"
-                self.log(f"  [{processed_target_count}/{target_total}] ✓ {path.name} (Tokens in: {tok_in}, Tokens out: {tok_out} tokens, Duration {response.elapsed_seconds:.1f}s)")
-            results.append(summary)
-            new_day_keys.add(key)
-
-        return results, new_day_keys
-
-    # ── Day-level summarization (parallel / async) ─────────────────────────
-
-    def summarize_days_parallel(
-        self,
-        days: list[DayEntries],
-        target_range: Optional[tuple[str, str]] = None,
-    ) -> tuple[list[SummaryUnit], set[str]]:
-        """
-        Run day summarization with concurrent async requests.
-        All day prompts are independent (raw context only) — safe to fire simultaneously.
-        Wraps the async implementation in asyncio.run() for the GUI thread.
-        Returns the same (results_list, new_day_keys) tuple as summarize_days().
-        """
-        return asyncio.run(self._async_summarize_days(days, target_range))
-
-    async def _async_summarize_days(
-        self,
-        days: list[DayEntries],
-        target_range: Optional[tuple[str, str]] = None,
-    ) -> tuple[list[SummaryUnit], set[str]]:
-        from .llm_client_async import AsyncLLMClient
-
-        async_client = AsyncLLMClient(
-            api_base=self.client.api_base,
-            model_name=self.client.model_name,
-            timeout=self.client.timeout,
-            api_key=self.client.api_key,
-            app_title=self.client.app_title,
-        )
-
-        concurrency = max(1, self.config.concurrency)
-        semaphore = asyncio.Semaphore(concurrency)
-
-        target_total = len(days)
-        if target_range:
-            target_total = sum(1 for d in days if target_range[0] <= d.date <= target_range[1])
-
-        # Determine which indices to process
-        start_idx = 0
-        end_date = None
-        if target_range:
-            start, end_date = target_range
-            for i, d in enumerate(days):
-                if d.date >= start:
-                    start_idx = i
-                    break
-            start_idx = max(0, start_idx - self.config.history_n)
-
-        pending_indices = []
-        for idx, day in enumerate(days):
-            if target_range:
-                if idx < start_idx:
-                    continue
-                if end_date and day.date > end_date:
-                    break
-            pending_indices.append(idx)
-
-        results_map: dict[int, SummaryUnit] = {}
-        new_day_keys: set[str] = set()
-        processed_count = 0
-        count_lock = asyncio.Lock()  # guards processed_count increments across concurrent coroutines
-
-        async def process_one(idx: int):
-            nonlocal processed_count
-            day = days[idx]
-            key = day.date
-
-            in_range = True
-            if target_range:
-                start, end = target_range
-                in_range = (start <= key <= end)
-
-            if self.progress.is_done("day", key):
-                existing = self.progress.load_unit("day", key)
-                if existing:
-                    results_map[idx] = existing
-                if in_range:
-                    async with count_lock:
-                        processed_count += 1
-                        _count = processed_count
-                    self.log(f"  ↷ Skipping {key} (already done) [{_count}/{target_total}]")
-                return
-
-            # Bug 4 fix: check stop BEFORE acquiring the semaphore so we don't
-            # consume a concurrency slot just to immediately bail out.
-            if self._is_stopped():
-                return
-
-            async with semaphore:
-                system_prompt, user_prompt, n_historic_days = self._build_day_prompt(days_list=days, idx=idx)
-                
-                # Context safety: reserve output_budget + 5k for overhead
-                reserved = self.config.output_budget + 5000
-                safety_limit = self.config.context_window - reserved
-                est = estimate_tokens(user_prompt, self.config.context_window, reserved)
-                
-                self.log(f"→ Sending day {key}. ~{est.estimated_tokens} / {safety_limit} tokens. Context: {n_historic_days} historic raw summaries | {concurrency} parallel slots")
-
-                response = await async_client.complete_async(
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    max_tokens=self.config.max_tokens,
-                    temperature=self.config.temperature,
-                    output_format=self.config.output_format,
-                    estimated_input_tokens=est.estimated_tokens,
-                )
-
-            summary = self._build_summary_unit_from_response(response, day, est)
-            # Save immediately after each completion (atomic — protects against crash mid-batch)
-            path = self.progress.save_unit(summary)
-            results_map[idx] = summary
-            new_day_keys.add(key)
-
-            if in_range:
-                async with count_lock:
-                    processed_count += 1
-                    _count = processed_count
-                tok_in = response.input_tokens if response.input_tokens is not None else "?"
-                tok_out = response.output_tokens if response.output_tokens is not None else "?"
-                self.log(f"  [{_count}/{target_total}] ✓ {path.name} (Tokens in: {tok_in}, Tokens out: {tok_out} tokens, Duration {response.elapsed_seconds:.1f}s)")
-
-        tasks = [process_one(idx) for idx in pending_indices]
-        await asyncio.gather(*tasks)
-
-        # Return in original order, along with set of newly generated keys
-        results_list = [results_map[i] for i in pending_indices if i in results_map]
-        return results_list, new_day_keys
-
-    # ── Single-day prompt builder ──────────────────────────────────────────
-
-    def _build_day_prompt(
-        self,
-        days_list: list[DayEntries],
-        idx: int,
-    ) -> tuple[str, str, int]:
-        """Build (system_prompt, user_prompt, n_historic_days) for one day. Pure function — no LLM calls."""
-        mode = self.config.mode
-        cfg = self.config
-        day = days_list[idx]
-        entries_text = day.combined_text
-
-        history_text = "(none)"
-
-        if cfg.history_n > 0:
-            from datetime import datetime, timedelta
-            target_dt = datetime.strptime(day.date, "%Y-%m-%d")
-            min_dt = target_dt - timedelta(days=cfg.history_n)
-            min_date_str = min_dt.strftime("%Y-%m-%d")
-
-            hist_items = []
-            start_scan = max(0, idx - 365)
-            for i in range(start_scan, idx):
-                prev_day = days_list[i]
-                if prev_day.date >= min_date_str:
-                    hist_items.append(f"[{prev_day.date}]\n{prev_day.combined_text}")
-
-            # Dynamic truncation loop — drop oldest if over token budget
-            reserved = cfg.output_budget + 2000
-            safety_limit = cfg.context_window - reserved
-            while True:
-                history_text = "\n\n".join(hist_items) if hist_items else "(none)"
-                if mode == "isolated":
-                    template_key = "day_isolated"
-                    user_prompt = cfg.template(template_key).format(
-                        date=day.date, entries=entries_text
-                    )
-                else:
-                    template_key = "day_historical"
-                    user_prompt = cfg.template(template_key).format(
-                        date=day.date, entries=entries_text,
-                        history=history_text, n=cfg.history_n
-                    )
-                system_prompt = "You are a thoughtful personal historian. Follow the exact output format requested."
-                est = estimate_tokens(system_prompt + "\n" + user_prompt, cfg.context_window, reserved)
-                if est.estimated_tokens > safety_limit and len(hist_items) > 0:
-                    hist_items.pop(0)
-                else:
-                    break
-        else:
-            if mode == "isolated":
-                template_key = "day_isolated"
-                user_prompt = cfg.template(template_key).format(
-                    date=day.date, entries=entries_text
-                )
-            else:
-                template_key = "day_historical"
-                user_prompt = cfg.template(template_key).format(
-                    date=day.date, entries=entries_text,
-                    history=history_text, n=cfg.history_n
-                )
-            system_prompt = "You are a thoughtful personal historian. Follow the exact output format requested."
-
-        n_historic_days = len(hist_items) if cfg.history_n > 0 else 0
-        return system_prompt, user_prompt, n_historic_days
-
-    def _summarize_single_day(
-        self,
-        days_list: list[DayEntries],
-        idx: int,
-    ) -> SummaryUnit:
-        """Build prompt for one day, call the LLM synchronously, return a SummaryUnit."""
-        day = days_list[idx]
-        system_prompt, user_prompt, n_historic_days = self._build_day_prompt(days_list=days_list, idx=idx)
-
-        cfg = self.config
-        reserved = cfg.output_budget + 5000
-        safety_limit = cfg.context_window - reserved
-        est = estimate_tokens(user_prompt, cfg.context_window, reserved)
-        self.log(f"→ Sending day {day.date}. ~{est.estimated_tokens} / {safety_limit} tokens. Context: {n_historic_days} historic raw summaries")
-
-        response = self.client.complete(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            max_tokens=cfg.max_tokens,
-            temperature=cfg.temperature,
-            output_format=cfg.output_format,
-            estimated_input_tokens=est.estimated_tokens,
-        )
-
-        return self._build_summary_unit_from_response(response, day, est), response
-
-    def _build_summary_unit_from_response(self, response, day: DayEntries, est) -> SummaryUnit:
-        """Construct a SummaryUnit from an LLMResponse and DayEntries."""
-        s = response.structured
-        mode = self.config.mode
-        cfg = self.config
-        return SummaryUnit(
-            unit="day",
-            period_start=day.date,
-            period_end=day.date,
-            summary=s.get("summary"),
-            emotional_tone=s.get("emotional_tone"),
-            energy_level=s.get("energy_level"),
-            social_connectedness=s.get("social_connectedness"),
-            forward_momentum=s.get("forward_momentum"),
-            key_events=s.get("key_events", []),
-            questions_raised=s.get("questions_raised", []),
-            entities=s.get("entities", {}),
-            # New fast-filter fields
-            overall_vibe=s.get("overall_vibe"),
-            time_of_day_texture=s.get("time_of_day_texture"),
-            # Machine-readable index
-            peak_moment=s.get("peak_moment"),
-            scalar_metrics=s.get("scalar_metrics"),
-            narrative_threads=s.get("narrative_threads"),
-            significant_delta=s.get("significant_delta"),
-            physiological_flags=s.get("physiological_flags"),
-            relational_map=s.get("relational_map"),
-            entity_mentions=s.get("entity_mentions"),
-            avoidance_signals=s.get("avoidance_signals"),
-            growth_markers=s.get("growth_markers"),
-            coping_mechanisms=s.get("coping_mechanisms"),
-            self_perception_snapshot=s.get("self_perception_snapshot"),
-            values_in_tension=s.get("values_in_tension"),
-            context_bridge=s.get("context_bridge"),
-            # Metadata
-            thinking_trace=response.parsed.thinking_trace,
+        day = days[idx]
+        entries_text = self._fit_day(day)
+        prompt = self.build_day_prompt(days, idx, entries_text)
+        response = self._ask(prompt, f"day {day.date}")
+        mode = f"historical_{self.config.history_n}" if self.config.mode == "historical" else "isolated"
+        return self._to_unit(
+            response, "day", day.date, day.date,
             source_units=[day.date],
             source_entry_count=len(day.entries),
-            token_count_input=response.input_tokens or est.estimated_tokens,
-            token_count_output=response.output_tokens,
-            model_used=self.client.model_name,
-            mode=f"{mode}_{cfg.history_n}" if mode == "historical" else "isolated",
-            processing_time_seconds=round(response.elapsed_seconds, 2),
-            timestamp_processed=datetime.now().isoformat(timespec="seconds"),
+            source_hash=fingerprint_day(day),
+            mode=mode,
         )
 
-    # ── Higher-level rollup summarization ─────────────────────────────────
+    def build_day_prompt(self, days: list[DayEntries], idx: int, entries_text: str) -> str:
+        """Fill the day template with as many background days as fit, newest first."""
+        day = days[idx]
+        historical = self.config.mode == "historical"
+        template = self.config.template(f"day_{'historical' if historical else 'isolated'}")
+        room = self._max_chars - len(template) - len(entries_text)
 
-    def summarize_higher_level(
-        self,
-        unit: str,                        # "week" | "month" | "year"
-        groups: list[list[SummaryUnit]],
-        prior_summaries: Optional[list[SummaryUnit]] = None,
-        grandchild_dict: Optional[dict] = None,
-        inject_grandchild_data: Optional[bool] = None,
-    ) -> list[SummaryUnit]:
-        """
-        Summarize groups of lower-level summaries into a higher-level summary.
-        E.g., list of week groups → month summaries.
-        Always sequential (these levels are few in number and depend on lower-level outputs).
-        """
-        results: list[SummaryUnit] = []
-        prior_summaries = prior_summaries or []
-        total = len(groups)
-        template_key = f"{unit}_isolated"
-        if self.config.mode == "historical":
-            historical_key = f"{unit}_historical"
-            try:
-                self.config.template(historical_key)
-                template_key = historical_key
-            except KeyError:
-                pass
-
-        for idx, group in enumerate(groups):
-            if not group:
-                continue
-
-            # For weeks, the key is the exact start date (Monday).
-            # For months, the key must be YYYY-MM. 
-            # For years, it must be YYYY.
-            # We use group[-1] to harvest the date string because the first week in a
-            # month might mathematically start in the previous month (e.g. 2025-12-29
-            # for Jan 2026). Using the last week guarantees we get the target period.
-            if unit == "month":
-                period_start = group[-1].period_start[:7]
-            elif unit == "year":
-                period_start = group[-1].period_start[:4]
-            else:
-                period_start = group[0].period_start
-                
-            period_end = group[-1].period_end
-
-            self._wait_if_paused()
-            if self._is_stopped():
-                self.log("⏹ Stop requested.")
-                break
-
-            key = period_start
-            if self.progress.is_done(unit, key):
-                self.log(f"  ↷ Skipping {unit} {key} (already done)")
-                existing = self.progress.load_unit(unit, key)
-                if existing:
-                    results.append(existing)
-                continue
-
-            self.log(f"  [{idx + 1}/{total}] Summarizing {unit} {period_start}…")
-
-            entries_text = "\n\n---\n\n".join(
-                _format_summary_as_context(s) for s in group
-            )
-
-            # Grandchild data injection (data from 2 levels lower in hierarchy)
-            inject = inject_grandchild_data if inject_grandchild_data is not None else self.config.inject_grandchild_data
-            raw_items = []
-            if inject and grandchild_dict:
-                for s in group:
-                    for child_date in getattr(s, "source_units", []):
-                        item = grandchild_dict.get(child_date)
-                        if item:
-                            text = getattr(item, "combined_text", None) or _format_summary_as_context(item)
-                            if text:
-                                raw_items.append(f"[{child_date}]\n{text}")
-
-            if self.config.mode == "historical":
-                history_list = (prior_summaries + results)[-self.config.history_n:]
-                if history_list:
-                    history_text = "\n\n---\n\n".join(_format_summary_as_context(s) for s in history_list)
-                else:
-                    child_unit = "day" if unit == "week" else "week" if unit == "month" else "month"
-                    child_sum = self.progress.load_all_units(child_unit)
-                    if child_sum:
-                        child_sum.sort(key=lambda x: x.period_start)
-                        prior_children = [s for s in child_sum if s.period_start < period_start]
-                        multiplier = 7 if unit == "week" else 4 if unit == "month" else 12
-                        needed_children = self.config.history_n * multiplier
-                        fallback_list = prior_children[-needed_children:]
-                        if fallback_list:
-                            history_text = f"([FALLBACK CONTEXT] The following are '{child_unit}' entries from before this period)\n\n"
-                            history_text += "\n\n---\n\n".join(_format_summary_as_context(s) for s in fallback_list)
-                        else:
-                            history_text = ""
-                    else:
-                        history_text = ""
-            else:
-                history_text = ""
-
-            try:
-                template = self.config.template(template_key)
-            except KeyError:
-                template = self.config.template(f"{unit}_isolated")
-
-            if not history_text:
-                history_text = "(No entries logged prior to this)"
-
-            system_prompt = "You are a thoughtful personal historian. Follow the exact output format requested."
-            reserved = self.config.output_budget + 5000
-            safety_limit = self.config.context_window - reserved
-            
-            # Token-safe builder loop — drop oldest grandchild items if over budget
-            grandchild_unit_label = "day" if unit == "week" else "week" if unit == "month" else "month"
-            while True:
-                grandchild_text = "\n\n---\n\n".join(raw_items) if raw_items else "(none)"
-                if "{grandchild_items}" in template:
-                    if "{history}" in template:
-                        user_prompt = template.format(
-                            date=period_start, entries=entries_text,
-                            grandchild_items=grandchild_text,
-                            history=history_text, n=self.config.history_n
-                        )
-                    else:
-                        user_prompt = template.format(date=period_start, entries=entries_text, grandchild_items=grandchild_text)
-                else:
-                    if "{history}" in template:
-                        user_prompt = template.format(
-                            date=period_start, entries=entries_text,
-                            history=history_text, n=self.config.history_n
-                        )
-                    else:
-                        user_prompt = template.format(date=period_start, entries=entries_text)
-
-                est = estimate_tokens(system_prompt + "\n" + user_prompt, self.config.context_window, reserved)
-                if est.estimated_tokens > safety_limit and len(raw_items) > 0:
-                    self.log(f"    ⚠ Context ({est.estimated_tokens} tokens) exceeds safety limit. Dropping oldest grandchild item.")
-                    raw_items.pop(0)
-                else:
+        background: list[str] = []
+        if historical:
+            oldest = (date.fromisoformat(day.date) - timedelta(days=self.config.history_n)).isoformat()
+            for previous in reversed(days[:idx]):
+                if previous.date < oldest:
                     break
+                text = previous.combined_text_filtered(self.config.history_roles)
+                block = f"[{previous.date}]\n{text}"
+                if len(block) + 2 > room:
+                    break
+                if text:
+                    background.insert(0, block)
+                    room -= len(block) + 2
+        return template.format(
+            date=day.date,
+            entries=entries_text,
+            history="\n\n".join(background) or "(none)",
+            n=len(background),
+        )
 
-            est = estimate_tokens(user_prompt, self.config.context_window, reserved)
-            child_count = len(group)
-            grandchild_count = len(raw_items)
-            self.log(f"→ Sending {unit} {period_start}. ~{est.estimated_tokens} / {safety_limit} tokens. Context: {child_count} child summaries + {grandchild_count} grandchild summaries")
+    def _fit_day(self, day: DayEntries) -> str:
+        """Return the day's text, condensed only if it cannot fit in one prompt.
 
-            response = self.client.complete(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                max_tokens=self.config.max_tokens,
-                temperature=self.config.temperature,
-                output_format=self.config.output_format,
-                estimated_input_tokens=est.estimated_tokens,
+        Chatbot replies are shortened first. If the author's own text is still too
+        long, the day is read in parts and the notes from all parts are used, so
+        nothing is silently cut off.
+        """
+        mode = "historical" if self.config.mode == "historical" else "isolated"
+        limit = self._max_chars - len(self.config.template(f"day_{mode}"))
+        if len(day.combined_text) <= limit:
+            return day.combined_text
+
+        text = shorten_assistant_replies(day, limit).combined_text
+        if len(text) <= limit:
+            self.log(f"    {day.date} is long: chatbot replies were shortened to fit.")
+            return text
+
+        parts = split_text(text, self._max_chars - len(DAY_PART_NOTES))
+        self.log(f"    {day.date} is too long for one prompt: reading it in {len(parts)} parts.")
+        notes = []
+        for number, part in enumerate(parts, start=1):
+            prompt = DAY_PART_NOTES.format(date=day.date, part=number, parts=len(parts), entries=part)
+            response = self._complete(prompt)
+            if response.finish_reason == "length":
+                raise SummaryQualityError(f"day {day.date}: notes for part {number} were cut off")
+            notes.append(response.parsed.clean_text)
+        combined = DAY_NOTES_HEADER + "\n".join(notes)
+        if len(combined) > limit:
+            raise SummaryQualityError(
+                f"day {day.date} does not fit even as notes. Increase context_window."
             )
+        return combined
 
-            s = response.structured
-            summary_unit = SummaryUnit(
-                unit=unit,
-                period_start=period_start,
-                period_end=period_end,
-                summary=s.get("summary"),
-                emotional_tone=s.get("emotional_tone"),
-                energy_level=s.get("energy_level"),
-                social_connectedness=s.get("social_connectedness"),
-                forward_momentum=s.get("forward_momentum"),
-                key_events=s.get("key_events", []),
-                questions_raised=s.get("questions_raised", []),
-                entities=s.get("entities", {}),
-                # New fast-filter fields
-                overall_vibe=s.get("overall_vibe"),
-                time_of_day_texture=s.get("time_of_day_texture"),
-                # Machine-readable index
-                peak_moment=s.get("peak_moment"),
-                scalar_metrics=s.get("scalar_metrics"),
-                narrative_threads=s.get("narrative_threads"),
-                significant_delta=s.get("significant_delta"),
-                physiological_flags=s.get("physiological_flags"),
-                relational_map=s.get("relational_map"),
-                entity_mentions=s.get("entity_mentions"),
-                avoidance_signals=s.get("avoidance_signals"),
-                growth_markers=s.get("growth_markers"),
-                coping_mechanisms=s.get("coping_mechanisms"),
-                self_perception_snapshot=s.get("self_perception_snapshot"),
-                values_in_tension=s.get("values_in_tension"),
-                context_bridge=s.get("context_bridge"),
-                # Metadata
-                thinking_trace=response.parsed.thinking_trace,
-                source_units=[s.period_start for s in group],
-                source_entry_count=sum(getattr(s, "source_entry_count", 0) for s in group),
-                token_count_input=response.input_tokens or est.estimated_tokens,
-                token_count_output=response.output_tokens,
-                model_used=self.client.model_name,
-                mode=self.config.mode,
-                processing_time_seconds=round(response.elapsed_seconds, 2),
-                timestamp_processed=datetime.now().isoformat(timespec="seconds"),
+    # ── Weeks, months, years ───────────────────────────────────────────────
+
+    def summarize_rollup(
+        self,
+        unit: str,
+        period_start: str,
+        children: list[SummaryUnit],
+        history: Optional[list[SummaryUnit]] = None,
+        grandchildren: Optional[list[DayEntries | SummaryUnit]] = None,
+    ) -> SummaryUnit:
+        """Summarise child summaries into one week, month or year.
+
+        Args:
+            unit: "week", "month" or "year".
+            period_start: Key the summary is stored under.
+            children: Summaries of the level below, oldest first.
+            history: Earlier summaries of the same level, oldest first.
+            grandchildren: Optional material from two levels down.
+
+        Raises:
+            LLMError: If the model is unavailable or gives no usable answer.
+        """
+        prompt = self.build_rollup_prompt(unit, period_start, children, history or [], grandchildren or [])
+        response = self._ask(prompt, f"{unit} {period_start}")
+        return self._to_unit(
+            response, unit, period_start, children[-1].period_end,
+            source_units=[c.period_start for c in children],
+            source_entry_count=sum(c.source_entry_count for c in children),
+            source_hash=fingerprint_children(children),
+            mode=self.config.mode,
+        )
+
+    def build_rollup_prompt(
+        self,
+        unit: str,
+        period_start: str,
+        children: list[SummaryUnit],
+        history: list[SummaryUnit],
+        grandchildren: list[DayEntries | SummaryUnit],
+    ) -> str:
+        """Fill a rollup template, giving up the least important material first.
+
+        Order: extra detail (oldest first), background (oldest first), then the
+        long form of the child summaries.
+        """
+        historical = self.config.mode == "historical"
+        template = self.config.template(f"{unit}_{'historical' if historical else 'isolated'}")
+        history = list(history) if historical else []
+        extra = [
+            f"[{g.date}]\n{g.combined_text}" if isinstance(g, DayEntries) else format_summary(g)
+            for g in grandchildren
+        ]
+        brief_children = False
+        while True:
+            prompt = template.format(
+                date=period_start,
+                entries=join_summaries(children, brief=brief_children),
+                history=join_summaries(history, brief=True) or "(none)",
+                n=len(history),
+                grandchild_items=GRANDCHILD_INTRO + "\n\n---\n\n".join(extra) if extra else "",
             )
-            path = self.progress.save_unit(summary_unit)
-            tok_in = response.input_tokens if response.input_tokens is not None else "?"
-            tok_out = response.output_tokens if response.output_tokens is not None else "?"
-            self.log(f"  [{idx + 1}/{total}] ✓ {path.name} (Tokens in: {tok_in}, Tokens out: {tok_out} tokens, Duration {response.elapsed_seconds:.1f}s)")
-            results.append(summary_unit)
+            if len(prompt) <= self._max_chars:
+                return prompt
+            if extra:
+                extra.pop(0)
+            elif history:
+                history.pop(0)
+            elif not brief_children:
+                self.log(f"    {unit} {period_start} is long: using the short form of its summaries.")
+                brief_children = True
+            else:
+                raise SummaryQualityError(
+                    f"{unit} {period_start} does not fit in the context window. Increase context_window."
+                )
 
-        return results
+    # ── Entities ───────────────────────────────────────────────────────────
 
     def synthesize_entity(self, label: str, timeline: list[dict]) -> str:
+        """Describe how the relationship with one person developed.
+
+        Args:
+            label: The person's name.
+            timeline: Dicts with "period_start" and "note", oldest first.
         """
-        Run the entity synthesis prompt and return the model's analysis text.
-        Includes context-safety logic to truncate long timelines if needed.
-        """
-        import json 
-        
-        system_prompt = "You are a thoughtful therapist and historian. Be honest and insightful."
-        reserved = self.config.output_budget + 5000
-        safety_limit = self.config.context_window - reserved
-        
         items = [f"[{e['period_start']}]: {e['note']}" for e in timeline]
-        
-        while True:
-            timeline_text = "\n\n".join(items) if items else "(none)"
-            user_prompt = self.config.template("entity_synthesis").format(
-                entity=label,
-                entity_timeline=timeline_text,
-            )
-            
-            est = estimate_tokens(system_prompt + "\n" + user_prompt, self.config.context_window, reserved)
-            if est.estimated_tokens > safety_limit and len(items) > 0:
-                self.log(f"    ⚠ Entity timeline ({est.estimated_tokens} tokens) exceeds safety limit. Dropping oldest mention.")
-                items.pop(0)
-            else:
-                break
+        template = self.config.template("entity_synthesis")
+        while items and len(template) + sum(len(i) + 2 for i in items) > self._max_chars:
+            items.pop(0)
+        prompt = template.format(entity=label, entity_timeline="\n\n".join(items) or "(none)")
+        return self._complete(prompt).parsed.clean_text
 
-        est = estimate_tokens(user_prompt, self.config.context_window, reserved)
-        self.log(f"  → Synthesizing entity '{label}' (~{est.estimated_tokens} tokens)")
+    # ── Model calls ────────────────────────────────────────────────────────
 
-        response = self.client.complete(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
+    @property
+    def _max_chars(self) -> int:
+        """Prompt budget in characters, system prompt already deducted."""
+        return int(self.config.prompt_budget * CHARS_PER_TOKEN) - len(SYSTEM_PROMPT)
+
+    def _complete(self, prompt: str) -> LLMResponse:
+        """Send one prompt with the configured settings."""
+        return self.client.complete(
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=prompt,
             max_tokens=self.config.max_tokens,
             temperature=self.config.temperature,
-            estimated_input_tokens=est.estimated_tokens,
+            output_format=self.config.output_format,
+            estimated_input_tokens=estimate_tokens(prompt).estimated_tokens,
         )
-        return response.parsed.clean_text
+
+    def _ask(self, prompt: str, label: str) -> LLMResponse:
+        """Ask for a summary, and once more if the answer is unusable or incomplete.
+
+        Raises:
+            SummaryQualityError: If no attempt produced a summary fit to store.
+        """
+        tokens = estimate_tokens(prompt).estimated_tokens
+        self.log(f"→ {label}: ~{tokens:,} of {self.config.prompt_budget:,} prompt tokens")
+        usable: Optional[LLMResponse] = None
+        problems: list[str] = []
+        for attempt in range(MAX_ATTEMPTS):
+            reminder = RETRY_REMINDER.format(problems="; ".join(problems)) if attempt else ""
+            response = self._complete(prompt + reminder)
+            problems, fatal = find_problems(response.structured, response.finish_reason)
+            if not problems:
+                return response
+            usable = usable if fatal else response
+            self.log(f"    ⚠ {label}, attempt {attempt + 1}: {'; '.join(problems)}")
+        if usable is None:
+            raise SummaryQualityError(f"{label}: {'; '.join(problems)}")
+        return usable
+
+    def _to_unit(
+        self, response: LLMResponse, unit: str, period_start: str, period_end: str, **metadata: object,
+    ) -> SummaryUnit:
+        """Combine the parsed answer with processing metadata."""
+        fields = response.structured
+        entities = fields.get("entities")
+        return SummaryUnit(
+            unit=unit,
+            period_start=period_start,
+            period_end=period_end,
+            key_events=fields.get("key_events") or [],
+            questions_raised=fields.get("questions_raised") or [],
+            entities=entities if isinstance(entities, dict) else {},
+            **{name: fields.get(name) for name in _TEXT_FIELDS},
+            thinking_trace=response.parsed.thinking_trace,
+            token_count_input=response.input_tokens,
+            token_count_output=response.output_tokens,
+            model_used=self.client.model_name,
+            processing_time_seconds=round(response.elapsed_seconds, 2),
+            timestamp_processed=datetime.now().isoformat(timespec="seconds"),
+            **metadata,
+        )

@@ -1,33 +1,32 @@
 """
 llm_client.py
 =============
-Shared LLM client for diary_ingestor.
-Supports:
-  - Local llama.cpp / OpenAI-compatible endpoint
-  - OpenRouter (https://openrouter.ai/api/v1)
+Model client for the parsers: short prompt in, short text out.
+
+Requests, retries and error handling come from the shared client in ``diary_core``.
 """
 from __future__ import annotations
 
-import json
-import urllib.error
-import urllib.request
 from typing import Optional
 
+from diary_core import llm_client as core
 
-class LLMClient:
+
+class LLMClient(core.LLMClient):
+    """Shared client with defaults that suit classification and date extraction."""
+
     def __init__(
         self,
         api_base: str = "http://localhost:8080",
         model_name: str = "local-model",
         api_key: Optional[str] = None,
         timeout: int = 60,
+        **options: object,
     ):
-        self.api_base = api_base.rstrip("/")
-        self.model_name = model_name
-        self.api_key = api_key
-        self.timeout = timeout
-
-    # ── Public interface ──────────────────────────────────────────────────
+        """Create a client. ``options`` are passed on to the shared client."""
+        super().__init__(
+            api_base, model_name, timeout=timeout, api_key=api_key, app_title="Diary Ingestor", **options,
+        )
 
     def complete(
         self,
@@ -36,54 +35,19 @@ class LLMClient:
         max_tokens: int = 20,
         temperature: float = 0.0,
     ) -> str:
-        """Send a chat completion request. Returns the raw text response."""
-        payload = json.dumps({
-            "model": self.model_name,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user",   "content": user_prompt},
-            ],
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-        }).encode("utf-8")
+        """Send a chat completion request and return the answer text.
 
-        url = self.api_base + "/v1/chat/completions"
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-            # OpenRouter extras
-            headers["HTTP-Referer"] = "https://diary-ingestor"
-            headers["X-Title"] = "Diary Ingestor"
-
-        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.URLError as exc:
-            raise RuntimeError(f"Network error reaching {url}: {exc}") from exc
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Server returned invalid JSON: {exc}") from exc
-
-        try:
-            return data["choices"][0]["message"]["content"].strip()
-        except (KeyError, IndexError) as exc:
-            raise RuntimeError(f"Unexpected API response shape: {data}") from exc
+        Raises:
+            LLMUnavailableError: If the server cannot be reached.
+            LLMError: If the reply is unusable.
+        """
+        response = super().complete(system_prompt, user_prompt, max_tokens, temperature)
+        return response.parsed.clean_text
 
     def test_connection(self) -> str:
-        """Try GET /v1/models. Returns short status string."""
-        url = self.api_base + "/v1/models"
-        headers = {}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                body = resp.read().decode("utf-8")
-            data = json.loads(body)
-            # For OpenRouter the list may be large; just show first model id
-            if isinstance(data, dict) and "data" in data:
-                ids = [m.get("id", "?") for m in data["data"][:3]]
-                return f"OK — models: {', '.join(ids)}"
-            return f"OK — {body[:120]}"
-        except Exception as exc:
-            raise RuntimeError(str(exc)) from exc
+        """Return a short status line naming a few of the server's models.
+
+        Raises:
+            LLMError: If the server cannot be reached.
+        """
+        return f"OK — models: {', '.join(self.fetch_models()[:3]) or 'none listed'}"

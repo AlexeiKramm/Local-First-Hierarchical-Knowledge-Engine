@@ -26,6 +26,30 @@ _REASONING_STRIP = re.compile(
 )
 
 
+# Timestamps above this are milliseconds: as seconds they would be past the year 5000.
+_MAX_SECONDS = 100_000_000_000
+
+
+def _message_text(content: object) -> str:
+    """Return the text of a message.
+
+    Messages with attachments store a list of parts instead of a string.
+    """
+    if isinstance(content, list):
+        parts = (p.get("text") if isinstance(p, dict) else p for p in content)
+        return "\n".join(p for p in parts if isinstance(p, str))
+    return content if isinstance(content, str) else ""
+
+
+def _message_time(message: dict) -> Optional[datetime]:
+    """Return the local time of a message, or None if it has no usable timestamp."""
+    try:
+        seconds = float(message.get("timestamp"))
+        return datetime.fromtimestamp(seconds / 1000 if seconds > _MAX_SECONDS else seconds)
+    except (TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
 def _strip_reasoning(text: str) -> str:
     """Remove OWUI reasoning blocks from assistant content."""
     return _REASONING_STRIP.sub("", text).strip()
@@ -56,8 +80,12 @@ def parse_owui_file(
     source_name = Path(filepath).name
     conv_count = 0
     skipped_count = 0
+    undated_count = 0
 
     for conv in raw:
+        if not isinstance(conv, dict):
+            skipped_count += 1
+            continue
         title = conv.get("title", "(no title)")
 
         if include_titles is not None and title not in include_titles:
@@ -81,21 +109,15 @@ def parse_owui_file(
             role = msg.get("role")
             if role not in ("user", "assistant"):
                 continue
-            content = msg.get("content", "")
-            if not content:
-                continue
+            content = _message_text(msg.get("content"))
             if role == "assistant":
                 content = _strip_reasoning(content)
-            if not content:
+            if not content.strip():
                 continue
 
-            timestamp = msg.get("timestamp")
-            if timestamp is None:
-                continue
-
-            try:
-                dt = datetime.fromtimestamp(int(timestamp))
-            except (ValueError, OSError, OverflowError):
+            dt = _message_time(msg)
+            if dt is None:
+                undated_count += 1
                 continue
 
             entries.append({
@@ -109,6 +131,9 @@ def parse_owui_file(
             })
 
     _log(f"  ✓ OWUI: {conv_count} conversations → {len(entries)} messages (skipped {skipped_count})")
+
+    if undated_count:
+        _log(f"  ⚠ {undated_count} message(s) have no usable timestamp and were left out")
 
     # Sort chronologically
     entries.sort(key=lambda e: (e["date"], e["time"]))

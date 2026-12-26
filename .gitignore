@@ -13,6 +13,7 @@ build/
 # Environments & Secrets (Never commit API keys or environment configs)
 .env
 .env.*
+!.env.example
 *.env
 *.key
 *.pem
@@ -43,19 +44,34 @@ config/ingest_config.json
 !config/ingest_config.example.json
 
 # Private Databases & Personal Data (Never track raw databases, exports, or entity indexes)
+# Databases with their journals, backups and copies (diary.db-journal, diary.db.bak, diary.db.old)
 *.db
-*.db-shm
-*.db-wal
+*.db-*
+*.db.*
 *.sqlite
+*.sqlite-*
+*.sqlite.*
 *.sqlite3
-data/*.db
-data/*.db-shm
-data/*.db-wal
-data/*.sqlite
-data/*.sqlite3
-data/*.json
-data/raw_data/**
+*.sqlite3-*
+*.sqlite3.*
+*.bak
+*.backup
+# Every JSON file is treated as private output (entries, summaries, people, caches).
+# A JSON file that belongs in the repository needs its own "!" line.
+*.json
+*.json.tmp
+!config/ingest_config.example.json
+# Exported entries, summaries and people, in any folder
+raw_entries/
+summaries/
+entities/
+entity_profiles/
+# Raw inputs and caches, also under a custom --data-dir
+**/raw_data/**
 !data/raw_data/drop_your_raw_data_files_here.file
+MyActivity*.html
+*.tar.gz
+*.zip
 data/processed/**
 data/cache/**
 data/sample_data/**

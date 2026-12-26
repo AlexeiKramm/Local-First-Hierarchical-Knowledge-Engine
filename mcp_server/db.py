@@ -319,7 +319,7 @@ def get_raw_entries_by_date(conn: sqlite3.Connection, date: str) -> list[RawEntr
         cursor = conn.execute(
             """
             SELECT date, time, source, source_file, text, role
-            FROM raw_entry WHERE date = ? ORDER BY time ASC
+            FROM raw_entry WHERE date = ? ORDER BY time ASC, rowid ASC
             """,
             (date,)
         )
@@ -337,6 +337,33 @@ def get_raw_entries_by_date(conn: sqlite3.Connection, date: str) -> list[RawEntr
     except sqlite3.Error as e:
         logger.error("Failed to retrieve raw entries for date %s: %s", date, e)
         raise DatabaseError(f"Failed to retrieve raw entries by date: {e}") from e
+
+
+def list_raw_dates(
+    conn: sqlite3.Connection, date_from: str | None = None, date_to: str | None = None
+) -> list[str]:
+    """List the days that have raw entries.
+
+    Args:
+        conn: An active SQLite database connection.
+        date_from: Earliest day (YYYY-MM-DD), or None.
+        date_to: Latest day (YYYY-MM-DD), or None.
+
+    Returns:
+        A sorted list of YYYY-MM-DD strings.
+
+    Raises:
+        DatabaseError: If the query fails.
+    """
+    try:
+        cursor = conn.execute(
+            "SELECT DISTINCT date FROM raw_entry WHERE date >= ? AND date <= ? ORDER BY date ASC",
+            (date_from or "", date_to or "9999-12-31")
+        )
+        return [row[0] for row in cursor.fetchall()]
+    except sqlite3.Error as e:
+        logger.error("Failed to list raw entry dates: %s", e)
+        raise DatabaseError(f"Failed to list raw entry dates: {e}") from e
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -396,12 +423,16 @@ def get_summary(conn: sqlite3.Connection, level: str, period_start: str) -> Summ
         raise DatabaseError(f"Failed to retrieve summary: {e}") from e
 
 
-def list_summaries(conn: sqlite3.Connection, level: str) -> list[str]:
+def list_summaries(
+    conn: sqlite3.Connection, level: str, date_from: str | None = None, date_to: str | None = None
+) -> list[str]:
     """Retrieve a sorted list of period_start dates for a given summary level.
 
     Args:
         conn: An active SQLite database connection.
         level: The summary level ("day", "week", "month", "year").
+        date_from: Leave out periods that end before this day (YYYY-MM-DD).
+        date_to: Leave out periods that start after this day (YYYY-MM-DD).
 
     Returns:
         A sorted list of period start date strings.
@@ -410,14 +441,46 @@ def list_summaries(conn: sqlite3.Connection, level: str) -> list[str]:
         DatabaseError: If the query fails.
     """
     try:
+        # Starts are "2024-11-04", "2024-11" or "2024" depending on the level, so
+        # each bound is cut to the length of the value it is compared with.
+        # period_end is checked too, so a week that began before date_from counts.
         cursor = conn.execute(
-            "SELECT period_start FROM summary WHERE level = ? ORDER BY period_start ASC",
-            (level,)
+            """
+            SELECT period_start FROM summary
+            WHERE level = :level
+              AND period_start <= substr(:date_to, 1, length(period_start))
+              AND (period_start >= substr(:date_from, 1, length(period_start))
+                   OR coalesce(period_end, '') >= :date_from)
+            ORDER BY period_start ASC
+            """,
+            {"level": level, "date_from": date_from or "", "date_to": date_to or "9999-12-31"}
         )
         return [row[0] for row in cursor.fetchall()]
     except sqlite3.Error as e:
         logger.error("Failed to list summaries for level %s: %s", level, e)
         raise DatabaseError(f"Failed to list summaries: {e}") from e
+
+
+def list_week_ends(conn: sqlite3.Connection) -> dict[str, str]:
+    """Map each week's period_start to the last day it covers.
+
+    Args:
+        conn: An active SQLite database connection.
+
+    Returns:
+        period_end by period_start.
+
+    Raises:
+        DatabaseError: If the query fails.
+    """
+    try:
+        cursor = conn.execute(
+            "SELECT period_start, coalesce(period_end, period_start) FROM summary WHERE level = 'week'"
+        )
+        return {row[0]: row[1] for row in cursor.fetchall()}
+    except sqlite3.Error as e:
+        logger.error("Failed to list week ends: %s", e)
+        raise DatabaseError(f"Failed to list week ends: {e}") from e
 
 
 # ─────────────────────────────────────────────────────────────────────────────

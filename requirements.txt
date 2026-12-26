@@ -1,8 +1,7 @@
 # Core Pipeline & MCP Agent Interface
-mcp>=1.0.0
+mcp>=1.10,<2  # 1.10 added structured_output=; 2.x removed mcp.server.fastmcp, which mcp_server.py is built on
 uvicorn>=0.30.0
 python-dotenv>=1.0.0
-aiohttp>=3.9.0
 beautifulsoup4>=4.12.0
 
 # GUI & Visualization (Optional)
@@ -11,3 +10,4 @@ tkcalendar>=1.6.0
 
 # Testing & Quality Assurance
 pytest>=8.0.0
+tzdata; platform_system == "Windows"

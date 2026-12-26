@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 def _project_root() -> Path:
     """Return the project root (the inner diary_core git repo directory)."""
     # This file is at: <root>/diary_ingestor/gui/tab_owui.py
-    return Path(__file__).resolve().parents[3]
+    return Path(__file__).resolve().parents[2]
 
 
 class OWUITab(ttk.Frame):

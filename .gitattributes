@@ -1,0 +1,4 @@
+# Keep line endings LF in the repo and the working tree, whatever OS edits the files.
+* text=auto eol=lf
+*.db binary
+*.png binary

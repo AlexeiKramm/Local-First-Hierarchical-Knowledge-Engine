@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 def _project_root() -> Path:
     """Return the project root (the inner diary_core git repo directory)."""
     # This file is at: <root>/diary_ingestor/gui/tab_assemble.py
-    return Path(__file__).resolve().parents[3]
+    return Path(__file__).resolve().parents[2]
 
 
 class AssembleTab(ttk.Frame):
@@ -168,6 +168,11 @@ class AssembleTab(ttk.Frame):
         threading.Thread(target=self._assemble_worker, args=(raw_dir, staged), daemon=True).start()
 
     def _assemble_worker(self, raw_dir: str, staged: list[dict]):
+        from contextlib import closing
+
+        from diary_core.search_index import refresh_search_index
+        from mcp_server.db import DatabaseError, get_db_connection
+
         from ..assembler import Assembler
         self._progress.start(10)
         self._log("Starting assembly…")
@@ -182,6 +187,13 @@ class AssembleTab(ttk.Frame):
             f"  Entries appended:   {result['appended']}\n"
             f"  Duplicates skipped: {result['skipped_duplicates']}"
         )
+
+        try:
+            with closing(get_db_connection(assembler.db_path)) as conn:
+                refresh_search_index(conn, self._log)
+            self._log("✓ Search index is up to date")
+        except DatabaseError as exc:
+            self._log(f"✗ {exc}. The entries are saved. The next run tries again.")
 
         merged_path = self._merged_var.get().strip()
         if merged_path:

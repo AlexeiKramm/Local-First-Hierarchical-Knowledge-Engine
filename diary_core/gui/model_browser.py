@@ -240,7 +240,8 @@ class ModelBrowserDialog(tk.Toplevel):
                 models = self.client.fetch_models_detailed()
                 self.after(0, lambda: self._populate(models))
             except Exception as exc:
-                self.after(0, lambda: self._on_fetch_error(str(exc)))
+                message = str(exc)  # exc no longer exists when the callback runs
+                self.after(0, lambda: self._on_fetch_error(message))
 
         threading.Thread(target=_worker, daemon=True).start()
 

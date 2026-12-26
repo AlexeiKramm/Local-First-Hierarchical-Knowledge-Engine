@@ -7,12 +7,38 @@ classification save-states, and manages the processed_sources.json manifest.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+from .parsers.gemini_parser import message_key
+
+logger = logging.getLogger(__name__)
 
 
 _MANIFEST_FILE = "processed_sources.json"
+_CHECKPOINT_VERSION = 2
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    """Read a JSON file. A missing or damaged file gives ``default`` and, if damaged, a warning."""
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("Ignoring unreadable file %s: %s", path.name, exc)
+        return default
+
+
+def _write_json(path: Path, data: Any) -> None:
+    """Write a JSON file through a temporary one, so an interruption cannot damage it."""
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    temporary.replace(path)
 
 
 class ProgressStore:
@@ -30,24 +56,23 @@ class ProgressStore:
     # ── Manifest ──────────────────────────────────────────────────────────
 
     def _load(self) -> dict:
-        if self._manifest_path.exists():
-            try:
-                with open(self._manifest_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return {"sources": {}}
+        return _read_json(self._manifest_path, {"sources": {}})
 
     def _save(self):
-        with open(self._manifest_path, "w", encoding="utf-8") as f:
-            json.dump(self._data, f, indent=2, ensure_ascii=False)
+        _write_json(self._manifest_path, self._data)
 
     def is_processed(self, filepath: str) -> bool:
         """Return True if this file was already processed and hasn't changed."""
-        key = str(filepath)
-        if key not in self._data["sources"]:
+        # The folder is used from Windows and Linux under different paths, so a record made
+        # on the other machine is matched by file name.
+        name = Path(filepath).name
+        sources = self._data["sources"]
+        record = sources.get(str(filepath)) or next(
+            (r for path, r in sources.items() if re.split(r"[\\/]", path)[-1] == name), None
+        )
+        if record is None:
             return False
-        stored_mtime = self._data["sources"][key].get("mtime", -1)
+        stored_mtime = record.get("mtime", -1)
         try:
             current_mtime = os.path.getmtime(filepath)
         except OSError:
@@ -56,7 +81,6 @@ class ProgressStore:
 
     def mark_processed(self, filepath: str, source_type: str, entries_added: int,
                        extra: Optional[dict] = None):
-        from datetime import datetime
         rec = {
             "type": source_type,
             "mtime": os.path.getmtime(filepath),
@@ -74,27 +98,53 @@ class ProgressStore:
         stem = Path(filepath).stem
         return self.store_dir / f"{stem}_classify_checkpoint.json"
 
-    def load_classify_checkpoint(self, filepath: str) -> dict[int, str]:
-        """
-        Returns {message_index: category} for already-classified messages.
-        Returns empty dict if no checkpoint or checkpoint doesn't exist.
-        """
-        cp = self._checkpoint_path(filepath)
-        if not cp.exists():
-            return {}
-        try:
-            with open(cp, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            # Keys are stored as strings in JSON; convert back to int
-            return {int(k): v for k, v in raw.items()}
-        except Exception:
-            return {}
+    def load_classify_checkpoint(
+        self, filepath: str, messages: Optional[list[dict]] = None,
+    ) -> dict[int, str]:
+        """Return {message index: category} for messages that are already classified.
 
-    def save_classify_checkpoint(self, filepath: str, checkpoint: dict[int, str]):
-        """Persist {index: category} checkpoint."""
-        cp = self._checkpoint_path(filepath)
-        with open(cp, "w", encoding="utf-8") as f:
-            json.dump({str(k): v for k, v in checkpoint.items()}, f, indent=2)
+        Args:
+            filepath: The export file.
+            messages: The messages parsed from it. Needed to find each message again when
+                the file is a newer export, in which positions have shifted.
+
+        Returns:
+            An empty dict if there is no readable checkpoint.
+        """
+        raw = _read_json(self._checkpoint_path(filepath), {})
+        if not raw:
+            return {}
+        if raw.get("version") == _CHECKPOINT_VERSION:
+            categories = raw["categories"]
+            return {
+                i: categories[key]
+                for i, key in enumerate(map(message_key, messages or []))
+                if key in categories
+            }
+        old = {int(k): v for k, v in raw.items()}
+        # The old format stored positions only. New activity is added at the top of an
+        # export, so the oldest message is the fixed point to count from.
+        shift = len(messages) - (max(old) + 1) if messages else 0
+        if shift:
+            logger.warning(
+                "%s: old checkpoint covers %d messages, the export has %d. Counting from the oldest.",
+                Path(filepath).name, max(old) + 1, len(messages),
+            )
+        return {i + shift: category for i, category in old.items() if i + shift >= 0}
+
+    def save_classify_checkpoint(
+        self, filepath: str, checkpoint: dict[int, str], messages: list[dict],
+    ) -> None:
+        """Save categories under each message's own key.
+
+        Categories of messages that are not in this export are kept, because a later
+        export may contain them again.
+        """
+        path = self._checkpoint_path(filepath)
+        previous = _read_json(path, {})
+        categories = previous["categories"] if previous.get("version") == _CHECKPOINT_VERSION else {}
+        categories.update({message_key(messages[i]): category for i, category in checkpoint.items()})
+        _write_json(path, {"version": _CHECKPOINT_VERSION, "categories": categories})
 
     def clear_classify_checkpoint(self, filepath: str):
         """Delete an existing checkpoint (force-reclassify mode)."""
@@ -109,19 +159,12 @@ class ProgressStore:
         return self.store_dir / f"{stem}_dates_cache.json"
 
     def load_date_cache(self, filepath: str) -> list[dict]:
-        cp = self._date_cache_path(filepath)
-        if not cp.exists():
-            return []
-        try:
-            with open(cp, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return []
+        """Return the date anchors found in an earlier scan, or an empty list."""
+        return _read_json(self._date_cache_path(filepath), [])
 
     def save_date_cache(self, filepath: str, entries: list[dict]):
-        cp = self._date_cache_path(filepath)
-        with open(cp, "w", encoding="utf-8") as f:
-            json.dump(entries, f, indent=2, ensure_ascii=False)
+        """Save the date anchors found so far."""
+        _write_json(self._date_cache_path(filepath), entries)
 
     def clear_date_cache(self, filepath: str):
         cp = self._date_cache_path(filepath)

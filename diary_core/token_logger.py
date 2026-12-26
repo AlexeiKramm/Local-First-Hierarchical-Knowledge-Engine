@@ -21,11 +21,14 @@ concurrent calls from sync and async contexts do not interleave rows.
 from __future__ import annotations
 
 import csv
+import logging
 import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
+
+logger = logging.getLogger(__name__)
 
 # Default log path — under logs/ directory
 DEFAULT_LOG_PATH = Path(__file__).resolve().parent.parent / "logs" / "token_usage.csv"
@@ -83,13 +86,17 @@ def log_api_call(
     # Thread-safe: lock guards the TOCTOU gap between exists-check and write,
     # and prevents interleaved rows when multiple concurrent complete_async()
     # calls fire log_api_call() simultaneously.
-    _lock: threading.Lock = _LOG_LOCK
-    with _lock:
-        file_path = Path(log_path)
-        file_exists = file_path.exists()
-
-        with open(file_path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow(row)
+    file_path = Path(log_path)
+    try:
+        with _LOG_LOCK:
+            # A fresh clone has no logs/ folder, because git does not track it.
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_exists = file_path.exists()
+            with open(file_path, "a", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS)
+                if not file_exists:
+                    writer.writeheader()
+                writer.writerow(row)
+    except OSError as exc:
+        # These are statistics. Losing a row must not lose the model's answer.
+        logger.warning("Could not write the token log: %s", exc)

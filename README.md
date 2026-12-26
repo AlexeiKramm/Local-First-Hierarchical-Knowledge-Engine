@@ -1,6 +1,6 @@
 # Local-First Hierarchical Knowledge Engine & MCP Server for Long-Horizon Text Streams
 
-> **Stack:** Python · SQLite (FTS5) · FastMCP · llama.cpp / vLLM · aiohttp · BeautifulSoup4 · Pytest
+> **Stack:** Python · SQLite (FTS5) · FastMCP · llama.cpp / vLLM · BeautifulSoup4 · Pytest
 
 ---
 
@@ -21,7 +21,7 @@ To solve this, I engineered a 4-tier hierarchical summarization pipeline (Day �
 - **Top-Down Agent Traversal:** Equips local agents with retrieval tools (multi-level summary reading, adjacent date inspection, bounded keyword search) and structured instructions to navigate from annual overviews down to specific days, pulling raw text only when target dates are confirmed.
 - **Harness-Agnostic MCP Integration:** Exposes data and retrieval tools as a local Model Context Protocol (MCP) server, allowing the knowledge engine to plug directly into any existing or future agent frontend (OpenCode, OpenWebUI, Hermes Agent, Claude Desktop) without modifying backend code.
 
-**Outcome:** The system enables local LLMs to navigate and query 6+ years of personal history on consumer hardware (NVIDIA RTX 3070 / RTX 4090 via `llama.cpp` / `vLLM`) with zero private data leakage, covered by **142 automated unit tests** passing in **~3.5 seconds**.
+**Outcome:** The system enables local LLMs to navigate and query 6+ years of personal history on consumer hardware (NVIDIA RTX 3070 / RTX 4090 via `llama.cpp` / `vLLM`) with zero private data leakage, covered by **489 automated tests** that run in **about 10 seconds**.
 
 ---
 
@@ -50,10 +50,10 @@ flowchart TD
         D & L1 & L2 & L3 & L4 --> MCP["Model Context Protocol Server<br/>(FastMCP: stdio / HTTP)"]
         
         MCP --> T1["get_summary<br/>(Hierarchical Reading)"]
-        MCP --> T2["search_full_text<br/>(1-Sentence Bounded FTS)"]
+        MCP --> T2["search_full_text<br/>(Bounded Excerpts)"]
         MCP --> T3["get_raw_entry<br/>(Targeted Ground Truth)"]
         MCP --> T4["list_entities<br/>(Entity Profiles)"]
-        MCP --> T5["agent_help<br/>(Navigation Manual)"]
+        MCP --> T5["get_diary_architecture_help<br/>(Navigation Manual)"]
     end
 
     subgraph Harnesses["4. Connected Agent Harnesses"]
@@ -72,7 +72,8 @@ Real-world temporal text streams rarely share a single schema. To test ingestion
 
 - **Monolithic HTML Parsing:** Used BeautifulSoup4 to traverse the 40MB HTML export, isolating individual conversation sessions, extracting timestamp headers, and preserving the prompt-response turn structure.
 - **Local SLM for Unstructured Text & Classification:** Where standard regex failed on messy legacy `.txt` files and complex HTML dialogue blocks, I used a compact local model (**Qwen 3.5 4B via `llama.cpp` / `vLLM`**) to extract dates, identify daily boundaries, and categorize message turns into clean schema records.
-- **Incremental Hash Deduplication:** Computed SHA-256 hashes for every entry's content and timestamp to ensure idempotent ingestion. Re-running the pipeline processes the dataset in seconds and skips already-ingested entries with zero duplicates.
+- **Incremental Hash Deduplication:** Every entry gets a SHA-256 id from its date, time, role, file and text, so running the pipeline again adds nothing. Overlapping exports with different file names and Gemini replies whose markup changed between exports are recognised as the same message. An edited entry in a text diary replaces its old version.
+- **Failures Are Not Data:** If the model is unreachable, a message stays unclassified and a diary stays unread until the next run. Nothing is filed under a guessed category or date.
 - **SQLite Database with FTS5 Search:** Stored all normalized entries in a centralized SQLite database with an `FTS5` full-text index, enabling microsecond keyword lookups across the entire 6-year history.
 
 > **Outcome:** Normalized **632 discrete daily entry bundles** spanning 2020–2026 into a ~90MB database, executing incremental updates with zero duplicate records.
@@ -102,8 +103,11 @@ To solve this, I engineered a pre-computed 4-tier hierarchical summarization eng
   - **Level 2 (Week Summaries):** Synthesizes 7 sequential daily summaries into weekly highlights and behavioral trends.
   - **Level 3 (Month Summaries):** Synthesizes 4–5 weekly summaries into monthly arcs and progress milestones.
   - **Level 4 (Year Summaries):** Synthesizes 12 monthly summaries into high-level annual overviews.
-- **Hash-Based Stale Cache Invalidation:** To prevent redundant LLM compute, every summary stores a SHA-256 hash of its source inputs. When a journal entry is edited or added, the system re-summarizes only the affected day, week, month, and year branch, leaving the remaining 99% of the database untouched.
-- **Local-First with Optional Cloud Backfill:** Built to run 100% locally via `llama.cpp` / `vLLM` on consumer GPUs for complete privacy. For users prioritizing initial setup speed over strict offline privacy, the pipeline also supports asynchronous cloud execution (via OpenRouter) to process the multi-year backlog in parallel, drastically reducing the time required compared to sequential local runs.
+- **Hash-Based Stale Cache Invalidation:** Every summary stores a SHA-256 hash of its source (`source_hash`). When an entry is added or edited, only its day and the week, month and year above it are summarised again. The check compares hashes on every run, so an interrupted run is simply continued by the next one. The background days in a day prompt are not part of the hash: one edit does not ripple into the following week. Summaries made before this field existed are kept as they are until something under them changes.
+- **Checked Model Output:** An answer that was cut off or has no narrative is requested once more and otherwise reported, never stored. An existing summary stays in place until its replacement is ready.
+- **Weeks and Months:** Weeks follow ISO 8601 and may span two months. A week belongs to the month and year of its first recorded day.
+- **Long Days:** If a day does not fit in the context window, chatbot replies are shortened first. If the author's own text is still too long, it is read in parts and summarised from the notes.
+- **Local-First with Optional Cloud Backfill:** Built to run 100% locally via `llama.cpp` / `vLLM` on consumer GPUs for complete privacy. For users prioritizing initial setup speed over strict offline privacy, the pipeline can also send several day requests at once to a cloud endpoint (such as OpenRouter) to process the multi-year backlog in parallel, drastically reducing the time required compared to sequential local runs.
 
 > **Outcome:** Synthesized 6 years of records into a complete 4-tier hierarchy on local consumer hardware (NVIDIA RTX 3070 / RTX 4090), enabling instant incremental updates whenever new journal entries are added.
 
@@ -128,7 +132,7 @@ User Query: "Compare my sleep consistency and training routine between Summer 20
 │  Agent compares monthly averages (sleep scores, workout frequency) and flags anomalous weeks.         │
 ├────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │  Step 3: Drill Down into Notable Weeks                                                                 │
-│  → get_summary(level="week", ["2024-W24", "2025-W25"])                                                 │
+│  → get_summary(level="week", ["2024-06-10", "2025-06-16"])                                             │
 │  Agent isolates specific drops in sleep quality linked to work deadlines and travel schedules.        │
 ├────────────────────────────────────────────────────────────────────────────────────────────────────────┤
 │  Step 4: Targeted Ground Truth                                                                │
@@ -139,10 +143,10 @@ Result: Synthesizes an accurate comparative report with zero cross-year confusio
 ```
 
 - **Top-Down Temporal Navigation:** Equips the agent with tools to navigate chronologically from macro to micro. By evaluating Annual and Monthly overviews first, the agent narrows a 6-year search space down to specific calendar weeks in 2 tool calls before reading raw notes.
-- **1-Sentence Radius FTS Search:** Instead of dumping multi-kilobyte records upon a keyword match, the SQLite FTS5 search tool extracts only the matching sentence plus a **1-sentence bounding radius** (1 sentence before, 1 sentence after). This provides sufficient context to verify relevance without polluting the prompt.
-- **Temporal Neighborhood Probing:** When an agent inspects a candidate date, dedicated range-query tools allow probing the immediately adjacent days (e.g. ±3 days) to capture local continuity without pulling full multi-month logs.
+- **Bounded Search Excerpts:** Instead of dumping multi-kilobyte records upon a keyword match, the search tool returns only the match and a fixed number of characters on each side (150 by default). It also reports the true number of hits and how they spread over the years, so the agent can narrow the search. This provides sufficient context to verify relevance without polluting the prompt.
+- **Temporal Neighborhood Probing:** When an agent inspects a candidate date, the listing and search tools accept a date range for probing the adjacent days (e.g. ±3 days) to capture local continuity without pulling full multi-month logs.
 - **Longitudinal Entity Tracking:** Exposes pre-indexed entity profiles (collaborators, recurring projects) across multi-year spans, allowing direct retrieval of subject-specific timelines without full database scans.
-- **Token-Bounded Discovery Metadata:** Directory and summary listing tools return bounded temporal range metadata (available year/month bounds and record counts) rather than dumping hundreds of raw date strings, preventing token exhaustion during initial exploration.
+- **Token-Bounded Responses:** Reading tools stop at about 90,000 characters (roughly 20k tokens) by default. A shortened response says what is missing and which call returns it, so nothing is dropped silently. A request for a date that does not exist returns the nearest available ones, so agents need not list every date up front.
 
 > **Outcome:** Structured top-down traversal keeps prompt token usage strictly bounded at each step, enabling local agents to complete complex multi-year queries that would otherwise saturate the context window and halt execution.
 
@@ -158,7 +162,7 @@ Coupling knowledge storage directly to a specific user interface or proprietary 
 [ Web: OpenWebUI / Network   ] ──( HTTP )──► [ FastMCP Server :8008 ] ──► [ Local Storage ]
                                              │
                                              ├─ get_summary()        (Hierarchical Reading)
-                                             ├─ search_full_text()   (1-Sentence Bounded FTS)
+                                             ├─ search_full_text()   (Bounded Excerpts)
                                              ├─ get_raw_entry()      (Ground Truth Lookup)
                                              └─ list_entities()      (Longitudinal Profiles)
 ```
@@ -180,24 +184,21 @@ Coupling knowledge storage directly to a specific user interface or proprietary 
 ### 1. Installation
 Clone the repository and install dependencies:
 ```bash
-git clone https://github.com/your-username/diary_analyzer.git
-cd diary_analyzer
+git clone https://github.com/AlexeiKramm/Local-First-Hierarchical-Knowledge-Engine.git
+cd Local-First-Hierarchical-Knowledge-Engine
 python -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
 ### 2. Configuration
-Copy the environment template and configure local paths:
+Copy the template and adjust it:
 ```bash
 cp .env.example .env
 ```
 
-Key environment options in `.env`:
+The main options for the ingestion pipeline:
 ```ini
-# Storage paths
-DIARY_DB_PATH=data/diary.db
-
 # Global local LLM endpoint (used by both Ingestion and Summarization)
 LLM_API_BASE=http://localhost:8080
 LLM_MODEL=qwen3.5-4b
@@ -213,13 +214,43 @@ LLM_MODEL=qwen3.5-4b
    mkdir -p data/raw_data
    # Place raw files inside data/raw_data/
    ```
-2. Execute the automated ETL parser and incremental summary builder:
+2. Run everything, from reading the files to finished summaries:
    ```bash
    python auto_ingest.py
    ```
 
+Run the same command whenever there are new files. It does only what is needed, continues after an interruption, lists anything it could not finish, and then exits with code 1.
+
+| Option | Purpose |
+|---|---|
+| `--status` | Show what is stored and which summaries are missing or out of date. Changes nothing. |
+| `--dry-run` | List the files that would be read, plus the status. |
+| `--skip-analysis` | Add entries without summarising. |
+| `--refresh-stale` | Also redo older summaries that miss entries or text. `--status` shows how many. |
+| `--rescan-diary` | Read text diaries again even if unchanged, for example to correct misread dates. |
+| `--data-dir DIR` | Use another folder with its own `raw_data/` and `diary.db`, for example for a trial run. |
+
+Optional settings go in `config/ingest_config.json` (copy `config/ingest_config.example.json`). Environment variables and `.env` override the endpoints in that file, and command-line options override both. The `ingestor` section is the model that sorts Gemini chats and finds dates; the `analyzer` section is the one that writes summaries. Each takes an optional `reasoning_effort`, which is sent with every request: `"none"` suits the short ingestor questions, and `"low"` keeps summaries quick. Leave it out for servers that do not know the setting. The accepted values depend on the server.
+
+The `summarization` section holds:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `context_window`, `max_tokens` | 262144, 16384 | Match these to your model. `max_tokens` includes thinking. |
+| `history_n` | 4 | Days of raw text given as background to a day summary. |
+| `history_roles` | user, assistant | Use `["user"]` to leave chatbot replies out of that background and save prompt tokens. |
+| `rollup_history_n` | 3 | Earlier weeks, months or years given as background to a rollup. |
+| `concurrency` | 3 | Parallel day requests. Use 1 for a local server with one slot. |
+| `temperature`, `timeout_seconds` | 0.3, 600 | Lower temperatures keep closer to the text. |
+
+The run also brings the full-text index up to date, writing only what changed, because a full rebuild can take many minutes on a network share.
+
+`python tools/repair_summaries.py --db data/diary.db` counts stored summaries that an older parser damaged and whose text can be restored without a model. Make a backup, then add `--apply` to restore them.
+
+`python tools/measure_pipeline.py` measures calls and prompt sizes with a fake model, offline.
+
 ### 4. Verification
-Execute the 142-test automated suite covering ETL parsers, database migrations, FTS5 tokenization, and FastMCP schemas:
+Execute the 489-test automated suite covering ETL parsers, the summary pipeline, database migrations, FTS5 tokenization, and FastMCP schemas:
 ```bash
 pytest
 ```
@@ -228,21 +259,45 @@ pytest
 
 The knowledge engine connects to any MCP-compliant frontend (Claude Desktop, OpenWebUI, OpenCode, Hermes Agent) using your harness's standard MCP addition flow:
 
-* **Standard I/O (`stdio`) Mode:** For desktop applications (e.g. Claude Desktop, OpenCode), register the server command in your client's MCP configuration:
+* **Standard I/O (`stdio`) Mode:** For desktop applications (e.g. Claude Desktop, OpenCode), register the server command in your client's MCP configuration. The client starts the server itself, and nothing is opened on the network. Use absolute paths, because clients start the server from their own folder, and point `command` at the virtual environment's Python (`venv\Scripts\python.exe` on Windows):
   ```json
   {
     "mcpServers": {
       "diary-knowledge-engine": {
-        "command": "python",
-        "args": ["-m", "mcp_server.mcp_server", "--mode", "stdio"],
-        "env": { "DIARY_DB_PATH": "data/diary.db" }
+        "command": "/path/to/project/venv/bin/python",
+        "args": ["/path/to/project/mcp_server/mcp_server.py", "--mode", "stdio"]
       }
     }
   }
   ```
 
-* **HTTP Mode:** For web-based or network frontends (e.g. OpenWebUI), launch the server:
+* **HTTP Mode (default):** For web-based or network frontends (e.g. OpenWebUI). HTTP mode listens on all network interfaces and does not start without a password. Generate one:
+  ```bash
+  python -c "import secrets; print(secrets.token_urlsafe(32))"
+  ```
+  Add it to `.env` in the project root, or set it as an environment variable, which takes priority:
+  ```ini
+  DIARY_MCP_PASSWORD=<password>
+  ```
+  Then launch the server:
   ```bash
   python -m mcp_server.mcp_server
   ```
-  Then add `http://localhost:8008/mcp` under your interface's MCP / Tool settings.
+  Add `http://localhost:8008/mcp` under your interface's MCP / Tool settings, or use the server's address if the frontend runs on another machine or in a container. The frontend must send the password with every request, in this header:
+  ```
+  Authorization: Bearer <password>
+  ```
+  If the frontend has a field for a Bearer token or API key, enter only the password there. If it takes custom headers, set the whole header, for example:
+  ```json
+  {
+    "url": "http://localhost:8008/mcp",
+    "headers": { "Authorization": "Bearer <password>" }
+  }
+  ```
+  Requests without the right password get the status `401 Unauthorized`.
+
+  > **Note:** Plain HTTP does not encrypt anything. The password and the diary text can be read by anyone who can intercept the traffic, so use HTTP mode only on a network you trust or through a VPN such as Tailscale.
+
+* **Database location:** Both modes read `data/diary.db` in the project folder. To use another file, set the environment variable `DIARY_DB_PATH` for the server process (in the JSON above, through an `"env"` block). A relative path counts from the project root. The server takes only `DIARY_MCP_PASSWORD` from `.env`. A `DIARY_DB_PATH` in `.env` applies to the ingestion pipeline but not to the server, so if you change it there, set it for the server process too.
+
+* **Without MCP (shell / any agent):** `scripts/diary_cli.py` calls the same tools directly from the command line, with no server or client config needed. See [scripts/README.md](scripts/README.md) for setup, examples, and a search workflow.

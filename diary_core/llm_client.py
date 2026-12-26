@@ -1,312 +1,182 @@
 """
 llm_client.py
 =============
-OpenAI-compatible API client.
-Supports local llama.cpp servers, OpenRouter (or any OpenAI-compatible endpoint).
+The one HTTP client for every model call in the project.
 
-Output token counts are read from the API response's `usage` block when available,
-giving ground-truth billing data for OpenRouter runs.
+Works with any OpenAI-compatible endpoint: a local llama.cpp / llama-swap server
+or a cloud API. Uses only the standard library. A client holds no connection
+state, so one instance can be shared between worker threads.
+
+This module covers transport (requests, retries, token counts). Turning the
+model's text into fields is done in ``response_parser``.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
-import re
-import sys
+import logging
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
+from .response_parser import SECTION_LABELS, parse_json_format, parse_section_format
 from .thinking_parser import ParsedResponse, strip_thinking
 from .token_logger import log_api_call
 
+__all__ = ["SECTION_LABELS", "LLMClient", "LLMError", "LLMResponse", "LLMUnavailableError"]
 
-# ─────────────────────────────────────────────
-#  Response parsing strategies
-# ─────────────────────────────────────────────
+logger = logging.getLogger(__name__)
 
-SECTION_LABELS = {
-    # ── Fast-filter fields (new) ──
-    "OVERALL_VIBE":             "overall_vibe",
-    "TIME_OF_DAY_TEXTURE":      "time_of_day_texture",
+# Seconds to wait before each new attempt. The length of the tuple sets the number of retries.
+RETRY_WAITS: tuple[float, ...] = (5, 15)
 
-    # ── Human-readable narrative (mapped to SummaryUnit fields) ──
-    "SUMMARY":                      "summary",
-    "EMOTIONAL_TONE":               "emotional_tone",
-    "EMOTIONAL TONE":               "emotional_tone",       # legacy alias
-    "ENERGY LEVEL":                 "energy_level",         # legacy alias
-    "SOCIAL CONNECTEDNESS":         "social_connectedness", # legacy alias
-    "FORWARD MOMENTUM":             "forward_momentum",     # legacy alias
-    "KEY EVENTS":                   "key_events",           # legacy alias
-    "QUESTIONS RAISED":             "questions_raised",     # legacy alias
-    "QUESTIONS_RAISED":             "questions_raised",
-    "ENTITIES":                     "entities",
-
-    # ── Machine-readable index (stored as raw strings in SummaryUnit.raw_index) ──
-    "KEY_EVENTS":                   "key_events",
-    "PEAK_MOMENT":                  "peak_moment",
-    "SCALAR_METRICS":               "scalar_metrics",
-    "NARRATIVE_THREADS":            "narrative_threads",
-    "SIGNIFICANT_DELTA":            "significant_delta",
-    "PHYSIOLOGICAL_FLAGS":          "physiological_flags",
-    "RELATIONAL_MAP":               "relational_map",
-    "AVOIDANCE_SIGNALS":            "avoidance_signals",
-    "GROWTH_MARKERS":               "growth_markers",
-    "COPING_MECHANISMS":            "coping_mechanisms",
-    "SELF_PERCEPTION_SNAPSHOT":     "self_perception_snapshot",
-    "VALUES_IN_TENSION":             "values_in_tension",
-    "CONTEXT_BRIDGE":               "context_bridge",
-    "ENTITY_MENTIONS":              "entity_mentions",
-
-    # ── Section dividers (ignored gracefully) ──
-    "=== MACHINE-READABLE INDEX ===":   None,
-    "=== HUMAN-READABLE NARRATIVE ===": None,
-
-    # ── Entity synthesis fields ──
-    "RELATIONSHIP_ARC":     "relationship_arc",
-    "EMOTIONAL_PATTERN":    "emotional_pattern",
-    "KEY_MOMENTS":          "key_moments",
-    "VALENCE_TREND":        "valence_trend",
-    "UNRESOLVED_QUESTIONS": "unresolved_questions",
-    "OVERALL_ASSESSMENT":   "overall_assessment",
-}
-
-# Fields that should be stored as raw text blocks (not forced into lists or ints)
-_RAW_BLOCK_FIELDS = {
-    "scalar_metrics", "narrative_threads", "significant_delta",
-    "physiological_flags", "relational_map", "avoidance_signals",
-    "growth_markers", "coping_mechanisms", "self_perception_snapshot",
-    "values_in_tension", "context_bridge", "peak_moment", "entity_mentions",
-    "relationship_arc", "emotional_pattern", "valence_trend", "overall_assessment",
-    "retrospective_note", "summary", "emotional_tone",
-    "overall_vibe", "time_of_day_texture",
-}
-
-# Enum/keyword fields — single string, no list splitting
-_ENUM_FIELDS = {"overall_vibe", "time_of_day_texture"}
-
-# List fields that come back as comma-separated or bullet lines
-_LIST_FIELDS = {"key_events", "questions_raised"}
+# Busy, restarting or loading a model: worth another try. Other 4xx codes are not.
+RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
 
-def _parse_section_format(text: str) -> dict:
-    """
-    Parse the model's section-header output format into a dict.
-    Handles:
-    - New fast-filter headers: OVERALL_VIBE, TIME_OF_DAY_TEXTURE
-    - Old-format headers: ENERGY LEVEL, CENTRAL THEMES, etc. (legacy aliases kept)
-    - New-format headers: SCALAR_METRICS, NARRATIVE_THREADS, etc.
-    - Fuzzy matching: SCALAR_METRICS and SCALAR METRICS treated identically.
-    - Scalar sub-field extraction from inside the SCALAR_METRICS raw block.
-    """
-    import re
-
-    result: dict = {}
-
-    # Build a normalised lookup: both "SCALAR_METRICS" and "SCALAR METRICS" → same key.
-    expanded_labels: dict[str, str | None] = {}
-    for raw_key, val in SECTION_LABELS.items():
-        expanded_labels[raw_key] = val
-        if "_" in raw_key:
-            expanded_labels[raw_key.replace("_", " ")] = val
-
-    known_headers = [k for k, v in expanded_labels.items() if v is not None]
-    known_headers_sorted = sorted(known_headers, key=len, reverse=True)
-
-    header_pat = re.compile(
-        r"^(" + "|".join(re.escape(k) for k in known_headers_sorted) + r")\s*[:\-]\s*",
-        re.IGNORECASE | re.MULTILINE,
-    )
-
-    positions = [(m.start(), m.group(1).upper(), m.end()) for m in header_pat.finditer(text)]
-
-    for i, (start, label, content_start) in enumerate(positions):
-        end = positions[i + 1][0] if i + 1 < len(positions) else len(text)
-        raw_content = text[content_start:end].strip()
-
-        normalised = label.replace(" ", "_")
-        key = expanded_labels.get(label) or expanded_labels.get(normalised)
-        if key is None:
-            continue  # section divider — skip
-
-        scalar_fields = {"energy_level", "social_connectedness", "forward_momentum"}
-        scalar_sub_list = {"central_themes"}  # legacy — ignored now
-
-        if key in scalar_fields:
-            m = re.search(r"\d", raw_content)
-            result[key] = int(m.group()) if m else None
-
-        elif key in _ENUM_FIELDS:
-            # Single keyword — take first word/token
-            first_token = raw_content.strip().split()[0].upper() if raw_content.strip() else None
-            result[key] = first_token
-
-        elif key in _LIST_FIELDS:
-            items = [re.sub(r"^[-•*]\s*", "", ln).strip()
-                     for ln in raw_content.splitlines() if ln.strip()]
-            if len(items) == 1 and "," in items[0]:
-                items = [x.strip() for x in items[0].split(",") if x.strip()]
-            result[key] = [i for i in items if i]
-
-        elif key == "entities":
-            entity_dict = {}
-            current_name = None
-            current_lines = []
-            for line in raw_content.splitlines():
-                m_head = re.match(r"^[-•*]?\s*\[?(.+?)\]?\s*[:\-]\s*(.*)$", line.strip())
-                if m_head and not line.startswith(" "):
-                    if current_name:
-                        entity_dict[current_name] = " ".join(current_lines).strip()
-                    current_name = m_head.group(1).strip()
-                    current_lines = [m_head.group(2).strip()] if m_head.group(2).strip() else []
-                elif current_name and line.strip():
-                    current_lines.append(line.strip())
-            if current_name:
-                entity_dict[current_name] = " ".join(current_lines).strip()
-            result[key] = entity_dict
-
-        elif key == "scalar_metrics":
-            result[key] = raw_content
-            _scalar_sub = {
-                "energy_level":         re.compile(r"ENERGY[_ ]LEVEL\s*[:\-]\s*(\d)", re.I),
-                "social_connectedness": re.compile(r"SOCIAL[_ ]CONNECTEDNESS\s*[:\-]\s*(\d)", re.I),
-                "forward_momentum":     re.compile(r"FORWARD[_ ]MOMENTUM\s*[:\-]\s*(\d)", re.I),
-            }
-            for sub_key, sub_pat in _scalar_sub.items():
-                if sub_key not in result:
-                    sm = sub_pat.search(raw_content)
-                    if sm:
-                        result[sub_key] = int(sm.group(1))
-
-        elif key in _RAW_BLOCK_FIELDS:
-            result[key] = raw_content
-
-        else:
-            result[key] = raw_content
-
-    # Strip stray section-banner lines
-    import re as _re
-    _banner = _re.compile(r"\s*===\s*.+?\s*===\s*$", _re.MULTILINE)
-    for k in list(result.keys()):
-        if isinstance(result[k], str):
-            result[k] = _banner.sub("", result[k]).rstrip()
-
-    return result
+class LLMError(RuntimeError):
+    """A model call failed in a way that retrying will not fix."""
 
 
-def _parse_json_format(text: str) -> dict:
-    """
-    Attempt to extract a JSON object from the model output.
-    Tries full parse first, then scans for the first {...} block.
-    """
-    import re
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
+class LLMUnavailableError(LLMError):
+    """The server could not be reached or stayed busy through every retry."""
 
-    m = re.search(r"\{.*\}", text, re.DOTALL)
-    if m:
-        try:
-            return json.loads(m.group())
-        except json.JSONDecodeError:
-            pass
-
-    return {}
-
-
-# ─────────────────────────────────────────────
-#  API client
-# ─────────────────────────────────────────────
 
 @dataclass
 class LLMResponse:
+    """The result of one completion.
+
+    Attributes:
+        parsed: Answer text and thinking trace, separated.
+        structured: Fields recognised in the answer.
+        raw_completion: Text exactly as returned.
+        elapsed_seconds: Wall time including retries.
+        input_tokens: Prompt tokens reported by the server, if any.
+        output_tokens: Completion tokens reported by the server, if any.
+        finish_reason: "stop", "length" (cut off at max_tokens), or None.
+    """
+
     parsed: ParsedResponse
-    structured: dict           # best-effort parsed structured fields
-    raw_completion: str        # raw text before thinking strip
+    structured: dict
+    raw_completion: str
     elapsed_seconds: float
-    input_tokens: Optional[int] = None    # from API usage block (ground truth)
-    output_tokens: Optional[int] = None   # from API usage block (ground truth)
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    finish_reason: Optional[str] = None
 
 
 class LLMClient:
-    """
-    Thin wrapper around any OpenAI-compatible API endpoint.
-    Supports:
-    - Local llama.cpp servers (no auth)
-    - OpenRouter and other cloud APIs (Bearer token auth via api_key)
-    - Model list probing (/v1/models)
-    - Chat completions (/v1/chat/completions)
-    - Section-header (default) or JSON output parsing
-    - Automatic thinking token stripping
-    - Ground-truth token logging from API usage block
-    """
+    """Thin wrapper around an OpenAI-compatible chat endpoint."""
 
     def __init__(
         self,
         api_base: str,
         model_name: str,
         timeout: int = 600,
-        api_key: str = "",
+        api_key: Optional[str] = "",
         app_title: str = "Diary Analyzer",
+        retry_waits: Optional[tuple[float, ...]] = None,
+        reasoning_effort: str = "",
+        sleep: Callable[[float], None] = time.sleep,
     ):
-        self.api_base = api_base.rstrip("/")
+        """Create a client.
+
+        Args:
+            api_base: Server address. A trailing "/v1" is accepted and removed,
+                because it is added to every request path.
+            model_name: Model id to request.
+            timeout: Seconds to wait for a reply.
+            api_key: Bearer token, or empty for local servers.
+            app_title: Name shown in OpenRouter's usage pages.
+            retry_waits: Seconds to wait before each retry. Defaults to RETRY_WAITS.
+            reasoning_effort: How much the model may think, such as "none", "low" or "high".
+                Empty sends nothing, so the server decides.
+            sleep: Injected so tests do not have to wait.
+        """
+        self.api_base = api_base.rstrip("/").removesuffix("/v1")
         self.model_name = model_name
         self.timeout = timeout
-        self.api_key = api_key
+        self.api_key = api_key or ""
         self.app_title = app_title
+        self._retry_waits = RETRY_WAITS if retry_waits is None else retry_waits
+        self.reasoning_effort = reasoning_effort
+        self._sleep = sleep
 
-    def _make_headers(self) -> dict:
+    def _make_headers(self) -> dict[str, str]:
+        """Return request headers, with authorisation when a key is set."""
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-            # OpenRouter ranking / attribution headers
+            # OpenRouter attribution headers
             headers["HTTP-Referer"] = "http://localhost"
             headers["X-Title"] = self.app_title
         return headers
 
-    # ── Connection utilities ───────────────────────────────────────────────
+    # ── Transport ──────────────────────────────────────────────────────────
 
-    def fetch_models(self) -> list[str]:
-        """Query /v1/models and return a list of model id strings."""
-        url = self.api_base + "/v1/models"
-        req = urllib.request.Request(url, method="GET", headers=self._make_headers())
+    def _request(self, path: str, payload: Optional[dict] = None, timeout: Optional[int] = None) -> dict:
+        """Send one HTTP request and decode the JSON reply.
+
+        Raises:
+            LLMUnavailableError: Connection problem, timeout or a retryable status.
+            LLMError: Any other HTTP error, or a reply that is not JSON.
+        """
+        request = urllib.request.Request(
+            self.api_base + path,
+            data=None if payload is None else json.dumps(payload).encode("utf-8"),
+            headers=self._make_headers(),
+            method="GET" if payload is None else "POST",
+        )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return [m["id"] for m in data.get("data", [])]
-        except Exception as exc:
-            raise RuntimeError(f"Cannot reach model list endpoint: {exc}") from exc
+            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            message = f"API error {exc.code}: {_error_message(exc)}"
+            if exc.code in RETRYABLE_STATUS:
+                raise LLMUnavailableError(message) from exc
+            raise LLMError(message) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            # URLError, timeouts and dropped connections are all OSError.
+            raise LLMUnavailableError(f"Cannot reach {self.api_base}: {exc}") from exc
+        except ValueError as exc:
+            raise LLMError(f"Server returned invalid JSON: {exc}") from exc
+
+    def _request_with_retry(self, path: str, payload: dict) -> dict:
+        """Call ``_request`` again after each configured wait while the server is unavailable."""
+        for wait in self._retry_waits:
+            try:
+                return self._request(path, payload)
+            except LLMUnavailableError as exc:
+                logger.warning("%s. Trying again in %ss.", exc, wait)
+                self._sleep(wait)
+        return self._request(path, payload)
+
+    # ── Models ─────────────────────────────────────────────────────────────
 
     def fetch_models_detailed(self) -> list[dict]:
-        """
-        Query /v1/models and return full model metadata objects.
+        """Return the metadata objects from /v1/models.
 
-        Each dict contains at minimum:
-          id, name, description, context_length,
-          pricing.prompt (cost per token), pricing.completion (cost per token)
-          top_provider.max_completion_tokens  (may be absent for local servers)
+        OpenRouter includes context length and pricing. Local servers may return
+        only the id.
 
-        OpenRouter returns all of these; local llama.cpp servers return only id.
+        Raises:
+            LLMError: If the list cannot be fetched.
         """
-        url = self.api_base + "/v1/models"
-        req = urllib.request.Request(url, method="GET", headers=self._make_headers())
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                return data.get("data", [])
-        except Exception as exc:
-            raise RuntimeError(f"Cannot reach model list endpoint: {exc}") from exc
+        return self._request("/v1/models", timeout=min(self.timeout, 30)).get("data", [])
+
+    def fetch_models(self) -> list[str]:
+        """Return the model ids offered by the server."""
+        return [m["id"] for m in self.fetch_models_detailed()]
 
     def test_connection(self) -> bool:
-        """Return True if the server is reachable, raise RuntimeError otherwise."""
+        """Return True if the server answers, otherwise raise LLMError."""
         self.fetch_models()
         return True
 
-    # ── Core completion ────────────────────────────────────────────────────
+    # ── Completion ─────────────────────────────────────────────────────────
 
     def complete(
         self,
@@ -314,145 +184,103 @@ class LLMClient:
         user_prompt: str,
         max_tokens: int = 1024,
         temperature: float = 0.3,
-        output_format: str = "section",   # "section" | "json"
+        output_format: str = "section",
         estimated_input_tokens: Optional[int] = None,
-    ) -> "LLMResponse":
-        """
-        Send a chat completion request and return a structured LLMResponse.
-
-        Token counts are read from the API response's ``usage`` block when present,
-        giving ground-truth billing data for OpenRouter and other metered APIs.
-        Both estimated and actual token counts are logged to ``token_usage_log.csv``
-        via :func:`log_api_call`.
+    ) -> LLMResponse:
+        """Send a chat completion and parse the answer.
 
         Args:
-            system_prompt: The system instruction string.
-            user_prompt: The user prompt containing the input text.
-            max_tokens: Maximum tokens in the completion (default 1024).
-            temperature: Sampling temperature (default 0.3).
-            output_format: ``"section"`` (default) for section-header parsing,
-                or ``"json"`` for JSON output.
-            estimated_input_tokens: Pre-flight token count estimate from the caller,
-                forwarded to the token usage logger. If ``None``, the CSV row will
-                have an empty estimated column.
+            system_prompt: The system message.
+            user_prompt: The user message.
+            max_tokens: Upper limit for the answer, thinking included.
+            temperature: Sampling temperature.
+            output_format: "section" for labelled text, or "json" to try JSON first.
+            estimated_input_tokens: Caller's estimate, stored in the token log so the
+                estimate can be compared with the real count.
+
+        Returns:
+            The parsed response.
+
+        Raises:
+            LLMUnavailableError: The server stayed unreachable through all retries.
+            LLMError: The request was refused or the reply was unusable.
         """
-        payload = json.dumps({
+        started = time.perf_counter()
+        payload = {
             "model": self.model_name,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user",   "content": user_prompt},
+                {"role": "user", "content": user_prompt},
             ],
             "max_tokens": max_tokens,
             "temperature": temperature,
-        }).encode("utf-8")
+        }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
+        data = self._request_with_retry("/v1/chat/completions", payload)
+        elapsed = time.perf_counter() - started
 
-        url = self.api_base + "/v1/chat/completions"
-        req = urllib.request.Request(
-            url,
-            data=payload,
-            headers=self._make_headers(),
-            method="POST",
-        )
+        raw, reasoning, finish_reason = _read_choice(data)
+        parsed = strip_thinking(raw)
+        parsed.thinking_trace = parsed.thinking_trace or reasoning
 
-        import http.client
-        import socket
+        structured = parse_json_format(parsed.clean_text) if output_format == "json" else {}
+        structured = structured or parse_section_format(parsed.clean_text)
 
-        MAX_RETRIES = 3
-        BACKOFF_SECONDS = [5, 15, 45]   # wait between attempts
-
-        t0 = time.perf_counter()
-        last_exc: Exception | None = None
-
-        for attempt in range(MAX_RETRIES):
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                break   # success — exit retry loop
-            except urllib.error.HTTPError as exc:
-                # HTTP 4xx/5xx — don't retry, surface immediately
-                body = exc.read().decode("utf-8")
-                try:
-                    err_data = json.loads(body)
-                    msg = err_data.get("error", {}).get("message", body)
-                except Exception:
-                    msg = body
-                raise RuntimeError(f"API Error ({exc.code}): {msg}") from exc
-            except (
-                ConnectionResetError,
-                http.client.RemoteDisconnected,
-                ConnectionAbortedError,
-                BrokenPipeError,
-            ) as exc:
-                # Server dropped the connection (common with llama.cpp under load)
-                last_exc = exc
-                if attempt < MAX_RETRIES - 1:
-                    wait = BACKOFF_SECONDS[attempt]
-                    import sys
-                    print(
-                        f"  ⚠ Server dropped connection (attempt {attempt + 1}/{MAX_RETRIES}): {exc}. "
-                        f"Retrying in {wait}s…",
-                        file=sys.stderr, flush=True,
-                    )
-                    time.sleep(wait)
-                    # Rebuild the request object (urllib reuses the socket — must recreate)
-                    req = urllib.request.Request(
-                        url, data=payload, headers=self._make_headers(), method="POST"
-                    )
-                else:
-                    raise RuntimeError(
-                        f"Server dropped connection after {MAX_RETRIES} attempts: {exc}"
-                    ) from exc
-            except urllib.error.URLError as exc:
-                raise RuntimeError(f"Network error: {exc}") from exc
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(f"Server returned invalid JSON: {exc}") from exc
-
-
-        elapsed = time.perf_counter() - t0
-
-        try:
-            raw_completion = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError) as exc:
-            raise RuntimeError(f"Unexpected API response shape: {data}") from exc
-
-        if raw_completion is None:
-            err_msg = data.get("error", {}).get("message")
-            ref = f": {err_msg}" if err_msg else ""
-            raise RuntimeError(
-                f"API returned empty completion (null content){ref}. "
-                f"This can happen due to moderation triggers, provider timeouts under high concurrency, or rate limits. "
-                f"Full Response: {json.dumps(data)}"
-            )
-
-        # Extract ground-truth token counts from usage block (present on OpenRouter, llama.cpp)
-        usage = data.get("usage", {})
+        usage = data.get("usage") or {}
         input_tokens = usage.get("prompt_tokens") or usage.get("input_tokens")
         output_tokens = usage.get("completion_tokens") or usage.get("output_tokens")
-
-        parsed = strip_thinking(raw_completion)
-
-        if output_format == "json":
-            structured = _parse_json_format(parsed.clean_text)
-            if not structured:
-                structured = _parse_section_format(parsed.clean_text)
-        else:
-            structured = _parse_section_format(parsed.clean_text)
-
-        # Log estimated vs actual token usage
         log_api_call(
             estimated_input_tokens=estimated_input_tokens,
             actual_input_tokens=input_tokens,
             actual_output_tokens=output_tokens,
-            char_count=(len(system_prompt) + 1 + len(user_prompt))
-                       if system_prompt or user_prompt else None,
+            char_count=len(system_prompt) + 1 + len(user_prompt),
             model=self.model_name,
         )
-
         return LLMResponse(
             parsed=parsed,
             structured=structured,
-            raw_completion=raw_completion,
+            raw_completion=raw,
             elapsed_seconds=elapsed,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            finish_reason=finish_reason,
         )
+
+
+def _read_choice(data: dict) -> tuple[str, Optional[str], Optional[str]]:
+    """Pull answer text, separate reasoning text and finish reason out of a reply.
+
+    Error messages name the shape of the reply, not its content, because the
+    content may quote the diary and messages end up in logs.
+
+    Raises:
+        LLMError: If there is no answer text.
+    """
+    try:
+        choice = data["choices"][0]
+        message = choice["message"]
+    except (KeyError, IndexError, TypeError) as exc:
+        detail = (data.get("error") or {}) if isinstance(data, dict) else {}
+        note = detail.get("message", "") if isinstance(detail, dict) else str(detail)
+        raise LLMError(f"Unexpected API response shape. {note}".strip()) from exc
+
+    finish_reason = choice.get("finish_reason")
+    reasoning = message.get("reasoning_content") or message.get("reasoning")
+    content = message.get("content")
+    if not content:
+        if reasoning and finish_reason == "length":
+            raise LLMError("The model used all of max_tokens for thinking and gave no answer")
+        raise LLMError(f"The model returned an empty answer (finish_reason={finish_reason})")
+    return content, reasoning, finish_reason
+
+
+def _error_message(exc: urllib.error.HTTPError) -> str:
+    """Return the server's own error text, or the status phrase if there is none."""
+    body = exc.read().decode("utf-8", errors="replace")
+    try:
+        error = json.loads(body).get("error", body)
+    except (ValueError, AttributeError):
+        error = body
+    text = error.get("message", "") if isinstance(error, dict) else str(error)
+    return (text or exc.reason or "")[:500]

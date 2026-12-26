@@ -4,16 +4,16 @@ entity_tracker.py
 Full two-pass entity profile builder, built into the diary_core
 package. Mirrors all functionality from useful_tools/entity_profile_builder.py.
 
-Pass 1 â€” Discovery:
+Pass 1 — Discovery:
   Scans all day summaries, reads ENTITY_MENTIONS fields, and writes a
   draft entity_profiles/_index.json (alias map + entity list). The human
   then reviews and merges aliases before running Pass 2.
 
-Pass 2 â€” Profile Generation:
+Pass 2 — Profile Generation:
   Reads the reviewed _index.json. For each entity it:
     1. Collects every ENTITY_MENTIONS snippet from day summaries.
     2. Enriches each appearance with raw diary entries from the day
-       itself and Â±N adjacent days (configurable). Also attaches the
+       itself and ±N adjacent days (configurable). Also attaches the
        day's emotional_tone and key_events for framing.
     3. Calls the LLM once per entity with the full enriched timeline.
     4. Saves entity_profiles/{id}.json.
@@ -31,7 +31,6 @@ import re
 import sqlite3
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -60,9 +59,9 @@ class EntityTrackerError(DatabaseError):
     pass
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 #  Backward-compatible EntityTracker (dossier-based, original implementation)
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 
 class EntityTracker:
     """
@@ -149,9 +148,9 @@ class EntityTracker:
         return "\n".join(lines)
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 #  Shared helpers
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 
 def _normalize_id(name: str) -> str:
     """Convert a name to a snake_case canonical ID."""
@@ -216,9 +215,9 @@ def _parse_entity_mentions_block(block: str) -> list[dict]:
     return mentions
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 #  Raw entry loading
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 
 def _load_raw_entries_from_db(db_conn: sqlite3.Connection, date_str: str) -> str:
     """
@@ -273,39 +272,26 @@ def _build_raw_context_window(
     return "\n\n".join(parts)
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 #  LLM call helper
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 
 def _call_llm(
     api_url: str, model: str, system_prompt: str,
     user_prompt: str, max_tokens: int = 3000, temperature: float = 0.5,
 ) -> str:
-    """Simple, self-contained OpenAI-compatible chat call."""
-    endpoint = api_url.rstrip("/") + "/v1/chat/completions"
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user",   "content": user_prompt},
-        ],
-        "max_tokens":  max_tokens,
-        "temperature": temperature,
-        "stream":      False,
-    }
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        endpoint, data=data,
-        headers={"Content-Type": "application/json"}, method="POST",
+    """Send one chat request through the shared client and return the answer text."""
+    client = LLMClient(api_base=api_url, model_name=model)
+    response = client.complete(
+        system_prompt=system_prompt, user_prompt=user_prompt,
+        max_tokens=max_tokens, temperature=temperature,
     )
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        result = json.loads(resp.read().decode("utf-8"))
-    return result["choices"][0]["message"]["content"]
+    return response.parsed.clean_text
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-#  Pass 2: Profile Generation â€” prompts
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
+#  Pass 2: Profile Generation — prompts
+# ─────────────────────────────────────────────────────────────────────────────
 
 _ENTITY_SYNTHESIS_SYSTEM = """\
 You are simultaneously a thoughtful therapist, empathic biographer, and personal historian.
@@ -320,24 +306,24 @@ appear in the diarist's life.
 
 You have been given two complementary types of evidence for each time this person was mentioned:
 
-  TYPE A â€” ENTITY_MENTIONS (pre-extracted, structured):
+  TYPE A — ENTITY_MENTIONS (pre-extracted, structured):
     Compact, model-labeled summaries of each interaction: the valence, a 1-2 sentence
     description, and the date. Use these as anchors and cross-references.
 
-  TYPE B â€” RAW DIARY ENTRIES (primary source, verbatim):
+  TYPE B — RAW DIARY ENTRIES (primary source, verbatim):
     The diarist's unedited words for the day of the mention and the {n_before} days before
     and {n_after} days after. These contain the full emotional texture, exact language,
     subtext, and context that the summary mention necessarily compresses. This is your richest
-    evidence â€” read it carefully and mine it for nuance that the summary skips.
+    evidence — read it carefully and mine it for nuance that the summary skips.
 
-â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+────────────────────────────────────────────────────────────
 FULL CHRONOLOGICAL EVIDENCE RECORD FOR "{entity}"
-â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+────────────────────────────────────────────────────────────
 {entity_timeline}
-â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+────────────────────────────────────────────────────────────
 
 Based on ALL of the above evidence, write a deep, specific, and psychologically rich synthesis.
-Be concrete â€” cite approximate dates when describing turning points or shifts. Avoid vague
+Be concrete — cite approximate dates when describing turning points or shifts. Avoid vague
 generalities. Use the diarist's own language and imagery where it illuminates the relationship.
 
 Format your response EXACTLY as follows (keep the section headers):
@@ -356,7 +342,7 @@ KEY_MOMENTS:
 - [YYYY-MM-DD approx]: [Provide a COMPREHENSIVE, highly detailed paragraph. Do NOT just write a single sentence. Explain the raw emotional nuance, what specifically happened, the subtext, what led up to the event, and *why* it mattered psychologically to the diarist. Pull heavily from the TYPE B raw entries to provide "meat" and texture.]
 - [YYYY-MM-DD approx]: [Detail...]
 - [YYYY-MM-DD approx]: [Detail...]
-(3â€“6 moments; choose for psychological significance and depth, not just frequency)
+(3–6 moments; choose for psychological significance and depth, not just frequency)
 
 VALENCE_TREND:
 [Describe the overall arc of emotional valence. Did the relationship get warmer, more
@@ -371,7 +357,7 @@ UNRESOLVED_QUESTIONS:
 - [Another unresolved or open thread]
 
 OVERALL_ASSESSMENT:
-[3â€“4 sentences: the nature, quality, psychological significance, and impact of this
+[3–4 sentences: the nature, quality, psychological significance, and impact of this
 relationship across the full diary period covered.]
 """
 
@@ -390,7 +376,7 @@ Combine them into a single unified synthesis using EXACTLY the same section head
 {partial_arcs}
 
 Write the final merged synthesis now. Keep it specific, chronological, and psychologically
-rich. Do not just concatenate â€” genuinely integrate the arcs into one coherent narrative.
+rich. Do not just concatenate — genuinely integrate the arcs into one coherent narrative.
 
 Format your response EXACTLY as follows (keep the section headers):
 
@@ -402,7 +388,7 @@ EMOTIONAL_PATTERN:
 
 KEY_MOMENTS:
 - [YYYY-MM-DD approx]: [Detail...]
-(3â€“6 most significant moments across the entire period)
+(3–6 most significant moments across the entire period)
 
 VALENCE_TREND:
 [Overall valence trajectory across the full period.]
@@ -414,13 +400,13 @@ UNRESOLVED_QUESTIONS:
 - [Unresolved thread]
 
 OVERALL_ASSESSMENT:
-[3â€“4 sentences covering the full arc.]
+[3–4 sentences covering the full arc.]
 """
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 #  Token budget helpers
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 
 _SAFETY_MARGIN:   float = 0.05  # reserve 5% of budget for variance
 
@@ -482,9 +468,9 @@ def _build_chunks(
     return chunks
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 #  Pass 1: Entity Discovery
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
 
 def run_pass1(db_conn: sqlite3.Connection, output_dir: str, log: callable) -> Path:
     """
@@ -499,7 +485,7 @@ def run_pass1(db_conn: sqlite3.Connection, output_dir: str, log: callable) -> Pa
     summaries = pm.load_all_units("day")
     log(f"  Loaded {len(summaries)} day summaries.")
 
-    # entity_id â†’ {display_name, aliases_set, first_mentioned, appearances}
+    # entity_id → {display_name, aliases_set, first_mentioned, appearances}
     registry: dict[str, dict] = {}
 
     for s in sorted(summaries, key=lambda x: x.period_start):
@@ -536,7 +522,7 @@ def run_pass1(db_conn: sqlite3.Connection, output_dir: str, log: callable) -> Pa
             if source < entry["first_mentioned"]:
                 entry["first_mentioned"] = source
 
-    # Build alias_map: every known alias â†’ canonical_id
+    # Build alias_map: every known alias → canonical_id
     alias_map: dict[str, str] = {}
     entities_list: list[dict] = []
     for eid, info in sorted(registry.items(), key=lambda x: -x[1]["appearances"]):
@@ -560,16 +546,16 @@ def run_pass1(db_conn: sqlite3.Connection, output_dir: str, log: callable) -> Pa
 
     log(f"\n  Discovered {len(entities_list)} unique entities.")
     log(f"  Wrote: {index_path}")
-    log("\n  â”€â”€â”€ TOP 20 BY APPEARANCE â”€â”€â”€")
+    log("\n  ─── TOP 20 BY APPEARANCE ───")
     for e in entities_list[:20]:
-        log(f"    {e['appearances']:>4}Ã—  {e['id']}  (first: {e['first_mentioned']})")
-    log("\n  âœ” Pass 1 complete. Review entity_index.json, merge aliases, then run Pass 2.")
+        log(f"    {e['appearances']:>4}×  {e['id']}  (first: {e['first_mentioned']})")
+    log("\n  ✔ Pass 1 complete. Review entity_index.json, merge aliases, then run Pass 2.")
     return index_path
 
 
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-#  Pass 2: Profile Generation â€” logic
-# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# ─────────────────────────────────────────────────────────────────────────────
+#  Pass 2: Profile Generation — logic
+# ─────────────────────────────────────────────────────────────────────────────
 
 def run_pass2(
     db_conn: sqlite3.Connection,
@@ -596,7 +582,7 @@ def run_pass2(
     index_path  = data_dir / "entity_index.json"
 
     if not index_path.exists():
-        log("  âœ— entity_index.json not found. Run Pass 1 first.")
+        log("  ✗ entity_index.json not found. Run Pass 1 first.")
         return
 
     with open(index_path, "r", encoding="utf-8") as f:
@@ -605,10 +591,10 @@ def run_pass2(
     alias_map: dict[str, str] = index.get("alias_map", {})
 
     if not alias_map:
-        log("  âœ— alias_map is empty. Run Pass 1 first.")
+        log("  ✗ alias_map is empty. Run Pass 1 first.")
         return
 
-    # Derive the work list purely from alias_map values â€” ignore the entities list.
+    # Derive the work list purely from alias_map values — ignore the entities list.
     # This is robust to manual _index.json edits where entities was partially cleaned
     # up but alias_map still holds the ground truth of what is canonical.
     all_canonical_ids = sorted(set(alias_map.values()))
@@ -617,7 +603,7 @@ def run_pass2(
         all_canonical_ids = [cid for cid in all_canonical_ids if cid in target_set]
     log(f"  Processing {len(all_canonical_ids)} canonical entity ID(s) from alias_map.")
 
-    # Build reverse map: canonical_id â†’ all aliases (surface forms) pointing to it
+    # Build reverse map: canonical_id → all aliases (surface forms) pointing to it
     reverse_alias: dict[str, list[str]] = {}
     for alias, cid in alias_map.items():
         reverse_alias.setdefault(cid, []).append(alias)
@@ -631,7 +617,7 @@ def run_pass2(
 
     for i, eid in enumerate(all_canonical_ids):
         if stop_event.is_set():
-            log("  â¹ Stopped.")
+            log("  ⏹ Stopped.")
             return
 
         aliases      = reverse_alias.get(eid, [eid])
@@ -640,7 +626,7 @@ def run_pass2(
         log(f"\n  [{i+1}/{len(all_canonical_ids)}] Building profile: {eid}")
         log(f"    Aliases ({len(aliases)}): {', '.join(sorted(aliases))}")
 
-        # â”€â”€ Collect all appearances â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Collect all appearances ────────────────────────────────────────────
         timestamped_knowledge: list[TimestampedKnowledge] = []
         timeline_blocks: list[str] = []
 
@@ -671,25 +657,25 @@ def run_pass2(
                 ))
 
                 # Build the evidence block sent to the LLM
-                # â”€â”€ TYPE A: structured mention snippet â”€â”€
+                # ── TYPE A: structured mention snippet ──
                 mention_block = (
-                    f"â”€â”€ TYPE A  [{source_date}]  valence={valence} â”€â”€\n"
+                    f"── TYPE A  [{source_date}]  valence={valence} ──\n"
                     f"{interaction_text}"
                 )
 
-                # â”€â”€ Attach day summary framing fields â”€â”€
+                # ── Attach day summary framing fields ──
                 framing_parts: list[str] = []
                 if s.emotional_tone:
                     framing_parts.append(f"Day emotional tone: {s.emotional_tone}")
                 if s.key_events:
                     events_str = "\n".join(
-                        f"  â€¢ {e}" for e in (s.key_events or [])[:5]
+                        f"  • {e}" for e in (s.key_events or [])[:5]
                     )
                     framing_parts.append(f"Key events that day:\n{events_str}")
                 if framing_parts:
                     mention_block += "\n\n[Day framing]\n" + "\n".join(framing_parts)
 
-                # â”€â”€ TYPE B: raw diary entries Â±N days from DB â”€â”€
+                # ── TYPE B: raw diary entries ±N days from DB ──
                 raw_context = _build_raw_context_window(
                     db_conn, source_date, n_before, n_after
                 )
@@ -700,14 +686,14 @@ def run_pass2(
                         source_date, n_before, n_after,
                     )
                 if raw_context:
-                    mention_block += f"\n\nâ”€â”€ TYPE B  raw entries (Â±{n_before}/{n_after} days) â”€â”€\n{raw_context}"
+                    mention_block += f"\n\n── TYPE B  raw entries (±{n_before}/{n_after} days) ──\n{raw_context}"
 
                 timeline_blocks.append(mention_block)
 
         mention_count = len(timestamped_knowledge)
         log(f"    Found {mention_count} mention(s).")
 
-        # â”€â”€ LLM synthesis â€” dynamic chunked â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── LLM synthesis — dynamic chunked ───────────────────────────────────
         arc_summary: str | None = None
         arc_chunks_used: int = 0
 
@@ -725,15 +711,15 @@ def run_pass2(
             arc_chunks_used = len(chunks)
 
             if arc_chunks_used == 1:
-                # Single chunk â€” standard path
-                entity_timeline = "\n\n" + ("\n\n" + "â”€" * 60 + "\n\n").join(chunks[0])
+                # Single chunk — standard path
+                entity_timeline = "\n\n" + ("\n\n" + "─" * 60 + "\n\n").join(chunks[0])
                 user_prompt = _ENTITY_SYNTHESIS_PROMPT.format(
                     entity          = display_name,
                     entity_timeline = entity_timeline,
                     n_before        = n_before,
                     n_after         = n_after,
                 )
-                log(f"    Single chunk ({len(user_prompt):,} chars). Calling LLMâ€¦")
+                log(f"    Single chunk ({len(user_prompt):,} chars). Calling LLM…")
                 try:
                     t0 = time.time()
                     arc_summary = _call_llm(
@@ -745,9 +731,9 @@ def run_pass2(
                         temperature   = 0.5,
                     )
                     elapsed = round(time.time() - t0, 1)
-                    log(f"    âœ“ Arc done ({elapsed}s, ~{len(arc_summary.split()):,} words).")
+                    log(f"    ✓ Arc done ({elapsed}s, ~{len(arc_summary.split()):,} words).")
                 except Exception as e:
-                    log(f"    âœ— LLM call failed: {e}")
+                    log(f"    ✗ LLM call failed: {e}")
                     arc_summary = None
             else:
                 # Multi-chunk path: synthesise each chunk, then merge
@@ -758,21 +744,21 @@ def run_pass2(
 
                 for ci, chunk_blocks in enumerate(chunks):
                     if stop_event.is_set():
-                        log("    â¹ Stopped during chunk synthesis.")
+                        log("    ⏹ Stopped during chunk synthesis.")
                         break
 
                     # Extract date range from this chunk's entries
                     chunk_dates = [
-                        b.split("]")[0].lstrip("â”€ TYPE A  [").strip()
+                        b.split("]")[0].lstrip("─ TYPE A  [").strip()
                         for b in chunk_blocks
                         if "TYPE A" in b
                     ]
                     date_range = (
-                        f"{chunk_dates[0]} â†’ {chunk_dates[-1]}"
+                        f"{chunk_dates[0]} → {chunk_dates[-1]}"
                         if chunk_dates else f"chunk {ci+1}"
                     )
 
-                    entity_timeline = "\n\n" + ("\n\n" + "â”€" * 60 + "\n\n").join(chunk_blocks)
+                    entity_timeline = "\n\n" + ("\n\n" + "─" * 60 + "\n\n").join(chunk_blocks)
                     chunk_header = (
                         f"NOTE: This is chunk {ci+1} of {arc_chunks_used} "
                         f"covering entries {date_range}. "
@@ -785,7 +771,7 @@ def run_pass2(
                         n_after         = n_after,
                     )
                     log(f"    Chunk {ci+1}/{arc_chunks_used} [{date_range}] "
-                        f"({len(user_prompt):,} chars)â€¦")
+                        f"({len(user_prompt):,} chars)…")
                     try:
                         t0 = time.time()
                         partial = _call_llm(
@@ -797,13 +783,13 @@ def run_pass2(
                             temperature   = 0.5,
                         )
                         elapsed = round(time.time() - t0, 1)
-                        log(f"      âœ“ Chunk {ci+1} done ({elapsed}s).")
+                        log(f"      ✓ Chunk {ci+1} done ({elapsed}s).")
                         partial_arcs.append(
-                            f"=== PARTIAL ARC â€” chunk {ci+1}/{arc_chunks_used} "
+                            f"=== PARTIAL ARC — chunk {ci+1}/{arc_chunks_used} "
                             f"[{date_range}] ===\n{partial}"
                         )
                     except Exception as e:
-                        log(f"      âœ— Chunk {ci+1} failed: {e}")
+                        log(f"      ✗ Chunk {ci+1} failed: {e}")
 
                 # Merging pass
                 if partial_arcs and not stop_event.is_set():
@@ -813,7 +799,7 @@ def run_pass2(
                         partial_arcs = "\n\n".join(partial_arcs),
                     )
                     log(f"    Merging {len(partial_arcs)} partial arcs "
-                        f"({len(merge_prompt):,} chars)â€¦")
+                        f"({len(merge_prompt):,} chars)…")
                     try:
                         t0 = time.time()
                         arc_summary = _call_llm(
@@ -825,16 +811,16 @@ def run_pass2(
                             temperature   = 0.5,
                         )
                         elapsed = round(time.time() - t0, 1)
-                        log(f"    âœ“ Merge done ({elapsed}s, "
+                        log(f"    ✓ Merge done ({elapsed}s, "
                             f"~{len(arc_summary.split()):,} words).")
                     except Exception as e:
-                        log(f"    âœ— Merge call failed: {e}")
+                        log(f"    ✗ Merge call failed: {e}")
                         # Fall back to concatenation of partial arcs
                         arc_summary = "\n\n".join(partial_arcs)
         else:
-            log("    No mentions found â€” skipping LLM synthesis.")
+            log("    No mentions found — skipping LLM synthesis.")
 
-        # â”€â”€ Save EntityProfile to database â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Save EntityProfile to database ─────────────────────────
         first_mention = (
             min(tk.valid_from for tk in timestamped_knowledge)
             if timestamped_knowledge else ""
@@ -854,7 +840,7 @@ def run_pass2(
         try:
             upsert_entity_profile(db_conn, profile)
         except DatabaseError as e:
-            log(f"    âœ— Failed to save profile to database: {e}")
+            log(f"    ✗ Failed to save profile to database: {e}")
             raise EntityTrackerError(str(e)) from e
         log(f"    Saved: {eid}  ({mention_count} mentions, "
             f"{arc_chunks_used} chunk(s))")
@@ -863,4 +849,4 @@ def run_pass2(
     index["last_pass2"] = datetime.now().isoformat(timespec="seconds")
     with open(index_path, "w", encoding="utf-8") as f:
         json.dump(index, f, ensure_ascii=False, indent=2)
-    log("\n  âœ” Pass 2 complete.")
+    log("\n  ✔ Pass 2 complete.")

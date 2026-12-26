@@ -1,8 +1,10 @@
+import argparse
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Annotated, Any
 
 # Ensure the project root is on the path when run directly
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -10,7 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # We will use the FastMCP wrapper from the official Anthropic SDK
 # Install via: pip install mcp
 from mcp.server.fastmcp import FastMCP
+from pydantic import BeforeValidator, Field
 
+from mcp_server.agent_guide import MANUAL, SERVER_INSTRUCTIONS
+from mcp_server.auth import BearerAuthMiddleware, MissingPasswordError, resolve_password
 from mcp_server.db import (
     DatabaseError,
     get_db_connection,
@@ -18,17 +23,75 @@ from mcp_server.db import (
     get_raw_entries_by_date,
     get_summary as db_get_summary,
     list_entity_profiles,
+    list_raw_dates,
     list_summaries as db_list_summaries,
+    list_week_ends,
+)
+from mcp_server.periods import (
+    get_closest_files,  # noqa: F401  (still importable from here, as before)
+    missing_period_hint,
+    parse_date_bound,
+    parse_date_range,
+)
+from mcp_server.responses import (
+    DEFAULT_MAX_CHARS,
+    RAW_ENTRY_OVERHEAD_CHARS,
+    SUMMARY_FIELDS,
+    SUMMARY_METADATA_FIELDS,
+    as_list,
+    char_budget,
+    check_paging,
+    compact_summary,
+    entity_not_found,
+    find_entity,
+    page_evidence,
+    page_raw_day,
+    raw_truncation,
+    summary_truncation,
+    to_json,
+)
+from mcp_server.search import (
+    describe_unindexed,
+    find_unindexed,
+    hits_per_year,
+    search_index,
+    search_user_messages,
 )
 
-# Define the server
-mcp = FastMCP("Personal Historian Diary MCP", dependencies=["mcp"])
+# Define the server. Clients that support it show the instructions to the model at
+# connection time; for the others, the tool descriptions stand on their own.
+mcp = FastMCP("Personal Historian Diary MCP", instructions=SERVER_INSTRUCTIONS, dependencies=["mcp"])
 
 # ─── Path Configuration ───────────────────────────────────────────────────────
 # Data directory at the project root
 BASE_DIR = Path(__file__).resolve().parent.parent / "data"
 # ─── Database Connection ──────────────────────────────────────────────────────
-_DB_PATH = str(BASE_DIR / "diary.db")
+DB_PATH_ENV = "DIARY_DB_PATH"
+
+
+def resolve_db_path(configured: str | None) -> str:
+    """Choose the database file.
+
+    Args:
+        configured: Value of DIARY_DB_PATH, or None or blank when it is not set.
+
+    Returns:
+        The default data/diary.db, or the configured path. A relative path counts from
+        the project root, because MCP clients start the server from their own folder.
+
+    Raises:
+        FileNotFoundError: If the configured file does not exist. SQLite would otherwise
+            create an empty database there and every tool would report no data.
+    """
+    if not configured or not configured.strip():
+        return str(BASE_DIR / "diary.db")
+    path = BASE_DIR.parent / Path(configured.strip()).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"{DB_PATH_ENV} points to {path}, which does not exist.")
+    return str(path)
+
+
+_DB_PATH = resolve_db_path(None)
 _db_conn: sqlite3.Connection | None = None
 
 def _get_db() -> sqlite3.Connection:
@@ -75,260 +138,89 @@ def _get_db() -> sqlite3.Connection:
 
 # ─── Helper Functions ─────────────────────────────────────────────────────────
 
-def get_closest_files(target_file: str, available_files: List[str]) -> tuple[Optional[str], Optional[str]]:
-    """
-    Given a target (e.g., '2024-11-08') and a sorted list of available period starts,
-    returns a tuple of (closest_previous_file, closest_next_file).
-    """
-    if not available_files:
-        return None, None
-    
-    prev_file = None
-    next_file = None
-    
-    for f in available_files:
-        if f < target_file:
-            prev_file = f
-        elif f > target_file and next_file is None:
-            next_file = f
-            break  # Stop as soon as we find the first file greater than the target
-            
-    return prev_file, next_file
+LEVELS = ("day", "week", "month", "year")
+ENTITY_MODES = ("full", "arc", "mentions")
+RAW_ROLES = ("all", "user", "assistant")
+SUMMARY_SOURCES = tuple(f"summary_{level}" for level in LEVELS)
+SEARCH_SCOPES = {
+    "user": ("raw",),
+    "all": ("raw", *SUMMARY_SOURCES),
+    "raw": ("raw",),
+    "summaries": SUMMARY_SOURCES,
+    **{level: (f"summary_{level}",) for level in LEVELS},
+}
+
+# Parameter types shared by several tools. An enum goes into the schema the model
+# sees, but the tools validate it, so a wrong value gets a short, helpful message.
+LevelParam = Annotated[str, Field(json_schema_extra={"enum": list(LEVELS)})]
+StringList = Annotated[list[str], BeforeValidator(as_list)]
+OptionalStringList = Annotated[list[str] | None, BeforeValidator(lambda v: None if v is None else as_list(v))]
+MaxChars = Annotated[int, Field(description="Approximate output limit in characters; 0 = no limit.")]
+DateFrom = Annotated[str | None, Field(description="Earliest date: YYYY-MM-DD, YYYY-MM or YYYY.")]
+DateTo = Annotated[str | None, Field(description="Latest date, inclusive; same formats.")]
+
+# Finding unindexed entries compares all IDs, so the answer is kept until the
+# database changes. data_version changes when another process writes to the file.
+_unindexed_cache: tuple[tuple[int, int, int], list[tuple[str, str]]] | None = None
+
+
+def _get_unindexed(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """Return content missing from the search index, cached per database state."""
+    global _unindexed_cache
+    key = (id(conn), conn.execute("PRAGMA data_version").fetchone()[0], conn.total_changes)
+    if _unindexed_cache is None or _unindexed_cache[0] != key:
+        _unindexed_cache = (key, find_unindexed(conn))
+    return _unindexed_cache[1]
+
+
+def _available_range(everything: list[str]) -> str:
+    """Finish a "nothing found" sentence with the range that does have data."""
+    return f" in that range. Available: {everything[0]} to {everything[-1]}." if everything else "."
+
+
+def _no_match_advice(query: str, scope: str, has_date_range: bool) -> str:
+    """Suggest what to try next, based on why this search may have missed."""
+    advice = []
+    if scope == "user" and len(query.split()) > 1:
+        advice.append("this scope matches the exact phrase, so search one distinctive word")
+    if has_date_range:
+        advice.append("drop the date range")
+    if scope == "user":
+        advice.append("try scope='summaries', where the topic may be worded differently")
+    else:
+        advice.append("try scope='user', which also matches inside words")
+    advice.append("try a synonym or a shorter word stem")
+    return "No matches. Next: " + "; ".join(advice) + "."
 
 # ─── MCP Tools ────────────────────────────────────────────────────────────────
+# structured_output=False: otherwise FastMCP sends every response twice, once as
+# text and once wrapped in {"result": ...}, and some clients show both.
 
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def get_diary_architecture_help() -> str:
     """
-    CALL THIS FIRST — returns the full system manual for the Diary Database Analyzer.
+    Returns the diary manual: reading depth per kind of question, summary fields, examples.
 
-    WHEN TO USE:
-      - At the very start of any diary-related request, before calling any other tool.
-      - When you are unsure which tool to call or how the data is structured.
-      - When the user references past feelings, historical periods, or old behaviour
-        patterns and you need orientation before diving in.
-
-    RETURNS:
-      A plain-text instruction manual covering: the data hierarchy (raw → day → week
-      → month → year), the query-scope traversal rules, and anti-hallucination rules.
-      Read it fully before proceeding.
-
-    IMPORTANT: Do NOT skip this call. Without it you are likely to query wrong levels,
-    guess dates, or miss the correct traversal depth.
+    WHEN TO USE: once, before the first broad or multi-step diary question. Skip it for a simple
+    lookup, or if you have already read it in this conversation.
     """
-    return """
-=== DIARY DATABASE — SYSTEM INSTRUCTIONS ===
-
-Your role: Personal Historian. Explore the user's past to answer their questions
-with appropriate depth — neither too shallow nor unnecessarily broad.
-
-SUMMARIES ARE YOUR PRIMARY SOURCE.
-For any query spanning more than a few days, summaries cover ~80% of what you need.
-They are not shallow placeholders — they are structured, rich digests. Drill deeper
-only when a concrete signal tells you to (see Section 2). Do not drill to raw entries
-or all day summaries by default; doing so wastes context and can cause failures.
+    return MANUAL
 
 
---- QUICK TOOL ROUTING ---
-
-IF the user asks about a person / relationship / "how did things go with X"
-  → list_entities() then get_entity_profile(entity_id)
-
-IF the user asks about a time period ("how was my 2023?", "what happened in March?")
-  → Determine the query scope (year / month / week / day) and follow Section 2.
-
-IF the user asks whether they ever mentioned a topic, place, or keyword
-  → search_full_text(query, scope="user")
-
-IF the user wants exact words from a specific day
-  → list_raw_files() then get_raw_entry([date])
-
-IF you are unsure which dates exist or how the data is structured
-  → list_summary_files("year") to get your bearings first
-
-
---- 1. DATA HIERARCHY ---
-
-The diary is a cascading hierarchical database:
-
-  year → month → week → day → raw (verbatim chat logs)
-
-Each level summarises the level below it. You navigate top-down, starting one
-level above the scope of the query. You stop when you have sufficient context —
-not when you have read everything.
-
-
---- 2. QUERY-SCOPE TRAVERSAL RULES ---
-
-Determine the temporal scope of the user's query (year / month / week / day)
-and follow the matching rule. Always anchor one level above the query scope.
-
-  YEAR-SCOPE query ("How was my 2024?" / "What changed in the past year?")
-    ✓ Read the year summary
-    ✓ Read ALL month summaries for that year
-    ✓ Read week summaries for the 2–3 most significant months
-      (flagged in month summaries by key_events or extreme scalar_metrics)
-    ✗ Do NOT read day summaries or raw entries unless the user asks
-
-  MONTH-SCOPE query ("How was my February?" / "Summarize the last 4 weeks")
-    ✓ Read the year summary (context anchor)
-    ✓ Read the month summary
-    ✓ Read ALL week summaries in that month/range
-    ✓ For each week, read day summaries for the 1–2 most notable days
-      (select by: key_events matching the query topic, OR scalar_metrics ≤ 3 or ≥ 8)
-    ✗ Do NOT read all day summaries; do NOT read raw entries unless the user asks
-
-  WEEK-SCOPE query ("How was my week of June 2nd?")
-    ✓ Read the month summary (context anchor)
-    ✓ Read the week summary
-    ✓ Read ALL day summaries for that week
-    ✓ Read raw entries for 1–2 days that stand out by key_events or query relevance
-    ✗ Do NOT read raw entries for every day
-
-  DAY-SCOPE query ("How was my January 15th?" / "What happened on [date]?")
-    ✓ Read the month summary (context anchor)
-    ✓ Read the week summary containing that day
-    ✓ Read the day summary
-    ✓ Read the raw entry for that day — ALWAYS (it is the point of a day query)
-    ✗ Do NOT read raw entries for adjacent days unless the user asks
-
-  PERSON query ("How did things go with X?" / "Tell me about my relationship with Y")
-    ✓ Call list_entities() → get_entity_profile(entity_id)
-    ✓ Use search_full_text(name, scope="user") to find relevant dates
-    ✓ Read day summaries for the most relevant dates from the evidence log
-    ✗ Do NOT read entity arc alone — check the evidence log for specific events
-
-
---- 3. SIGNALS THAT JUSTIFY GOING ONE LEVEL DEEPER ---
-
-Only drill beyond the scope-appropriate depth if you observe:
-  • key_events in a summary directly match the user's query topic
-  • scalar_metrics Energy / Social / Momentum ≤ 3 or ≥ 8 on a specific day
-  • The user explicitly asks for "exact words", "what did I write", "show me"
-  • A summary narrative mentions a pivotal event you cannot describe from the summary
-
-
---- 4. WORKED EXAMPLES ---
-
-EXAMPLE A — "How was my February 2026?" (month-scope)
-  1. list_summary_files("year") → get_summary("year", ["2026"]) — context anchor
-  2. list_summary_files("month") → get_summary("month", ["2026-02"]) — month overview
-  3. list_summary_files("week") → get_summary("week", [all weeks in Feb 2026]) — all weeks
-  4. For each week, check key_events and scalar_metrics → pick 1-2 notable days per week
-  5. get_summary("day", [those 4-8 notable day dates]) — targeted day summaries
-  6. Synthesize. Do NOT fetch all ~28 day summaries or any raw entries.
-
-EXAMPLE B — "How was my week of June 2nd?" (week-scope)
-  1. list_summary_files("month") → get_summary("month", ["2025-06"]) — context anchor
-  2. list_summary_files("week") → get_summary("week", ["2025-06-02"]) — week summary
-  3. list_summary_files("day") → get_summary("day", [all days in that week]) — all ~7 day summaries
-  4. From day summaries, identify 1-2 stand-out days → get_raw_entry([those dates])
-  5. Synthesize.
-
-EXAMPLE C — "How was January 15th?" (day-scope)
-  1. list_summary_files("month") → get_summary("month", ["2025-01"]) — context anchor
-  2. list_summary_files("week") → get_summary("week", [week containing Jan 15]) — week context
-  3. list_summary_files("day") → get_summary("day", ["2025-01-15"]) — day summary
-  4. list_raw_files() → get_raw_entry(["2025-01-15"]) — always read raw for day queries
-  5. Synthesize.
-
-EXAMPLE D — "How was my 2024?" (year-scope)
-  1. list_summary_files("year") → get_summary("year", ["2024"]) — year overview
-  2. list_summary_files("month") → get_summary("month", [all 2024 months]) — all months
-  3. From month summaries, identify 2-3 most significant months
-  4. list_summary_files("week") → get_summary("week", [weeks in those months]) — targeted weeks
-  5. Synthesize. Do NOT read day summaries or raw entries.
-
-
---- 5. WHAT IS INSIDE A SUMMARY FILE ---
-
-Every day/week/month/year summary contains structured metadata you can act on:
-
-  summary             — narrative overview of the period
-  emotional_tone      — dominant mood of the period
-  key_events          — list of significant happenings; primary filter for drilling deeper
-  scalar_metrics      — Energy Level, Social Connectedness, Forward Momentum
-                         (0-10 scores). Scores ≤ 3 or ≥ 8 are notable signals
-  narrative_threads   — ongoing life arcs (open/closed); great for context
-  growth_markers      — positive developments the user may not have noticed
-  coping_mechanisms   — how the user dealt with stress in this period
-  avoidance_signals   — things the user was steering away from
-  questions_raised    — unresolved tensions the user was sitting with
-
-
---- 6. TRAVERSAL PIPELINE (follow this order) ---
-
-STEP A — ORIENT YOURSELF
-  - Determine the query scope (year / month / week / day).
-  - Never guess filenames. Call list_summary_files(level) to see what exists.
-  - For a person query, call list_entities() first to get the canonical ID.
-
-STEP B — ANCHOR AND DRILL (scope-appropriate depth)
-  - Start one level above the query scope (see Section 2).
-  - Read the required levels for your scope. Batch multiple dates in one call.
-  - After each level, check key_events and scalar_metrics to decide if drilling
-    deeper is justified by a concrete signal (see Section 3).
-
-STEP C — KEYWORD / TOPIC SEARCH (when needed)
-  - If the user asks "did I ever mention X?", run search_full_text(query).
-  - Use scope="user" to search only the user's own words (filters AI replies).
-  - Use date_from / date_to to narrow results if the hit count is large.
-
-STEP D — HIGH-DEFINITION EXTRACTION (targeted, not exhaustive)
-  - Read raw entries ONLY for: day-scope queries (always), or when key_events
-    or scalar_metrics justify it, or when the user explicitly asks.
-  - Raw entries are large — only fetch when you have a precise date target.
-  - Batch multiple dates in one call.
-
-
---- 7. WHEN TO STOP ---
-
-Stop reading when you have covered the levels required by your query scope.
-Do NOT continue drilling to be thorough — unnecessary depth consumes context
-that cannot be recovered and can cause request failures.
-
-You have enough context when:
-  • You have read all required levels for the query scope (Section 2).
-  • You can cite specific dates, events, and emotions relevant to the query.
-  • No concrete signal from Section 3 is calling you deeper.
-
-
---- 8. ANTI-HALLUCINATION RULES ---
-
-  - NEVER invent or guess a filename. Always verify with list_summary_files first.
-  - If a tool returns status "not_found", READ the smart_fallback_hint field.
-    It tells you the nearest available previous and next dates. Use those.
-  - Batch your requests. Pass a list of dates to get_summary or get_raw_entry
-    rather than making one call per date — saves round-trips and context.
-"""
-
-@mcp.tool()
+@mcp.tool(structured_output=False)
 def list_entities() -> str:
     """
-    Returns a directory of every tracked person in the user's life (IDs, roles, mention counts).
+    Lists every person tracked in the diary, most-mentioned first.
 
-    WHEN TO USE:
-      - Whenever the user mentions any person by name, nickname, or role
-        (e.g. "my friend Alex", "my boss", "that girl I dated").
-      - Always call this BEFORE calling get_entity_profile — you need the
-        canonical ID first.
-      - When the user asks "who have I written about most?" or "who are
-        the important people in my life?"
+    WHEN TO USE: "who are the important people?", or to find someone you only know by role.
+    If you have a name or nickname, call get_entity_profile directly; it resolves both.
 
-    DO NOT USE when you already have the canonical entity ID from a previous
-    call in the same session — skip straight to get_entity_profile.
-
-    RETURNS:
-      JSON array sorted by mention count (most-mentioned first). Each item has:
-      `id` (use this in get_entity_profile), `role`, `mentions`.
+    RETURNS: JSON array of {id, mentions, role}. `role` appears only where one is recorded.
     """
     try:
-        conn = _get_db()
+        profiles = list_entity_profiles(_get_db())
     except RuntimeError as e:
         return f"ERROR: {e}"
-
-    try:
-        profiles = list_entity_profiles(conn)
     except DatabaseError:
         return "ERROR: Could not read entity profiles from database."
 
@@ -337,534 +229,366 @@ def list_entities() -> str:
 
     entities = []
     for p in profiles:
-        mention_count = p.stable_facts.get("mention_count", len(p.timestamped_knowledge))
-        entities.append({
-            "id": p.id,
-            "role": p.role_in_authors_life,
-            "mentions": mention_count,
-        })
+        entity = {"id": p.id, "mentions": p.stable_facts.get("mention_count", len(p.timestamped_knowledge))}
+        if p.role_in_authors_life:
+            entity["role"] = p.role_in_authors_life
+        entities.append(entity)
 
     entities.sort(key=lambda x: -x["mentions"])
-    return json.dumps(entities, indent=2)
+    return to_json(entities)
 
-@mcp.tool()
-def get_entity_profile(entity_id: str, as_of_date: str = None, mode: str = "full") -> str:
+
+@mcp.tool(structured_output=False)
+def get_entity_profile(
+    entity_id: Annotated[str, Field(description="ID, name or nickname.")],
+    as_of_date: Annotated[
+        str | None, Field(description="YYYY-MM-DD. Hides evidence after this date.")
+    ] = None,
+    mode: Annotated[
+        str,
+        Field(
+            description="'arc' = relationship narrative, 'mentions' = dated evidence, 'full' = both.",
+            json_schema_extra={"enum": list(ENTITY_MODES)},
+        ),
+    ] = "full",
+    max_chars: MaxChars = DEFAULT_MAX_CHARS,
+    offset: Annotated[int, Field(description="Evidence entries to skip, for paging.")] = 0,
+) -> str:
     """
-    Fetches the full relationship arc and chronological evidence log for a specific person.
+    Fetches what the diary records about one person: relationship arc and dated evidence, oldest first.
 
-    WHEN TO USE:
-      - Any time the user asks about a specific person, their relationship with
-        someone, or how someone has changed over time.
-      - When the user asks "how did things go with X?", "what do I know about Y?",
-        "when did Z and I stop talking?"
-      - After calling list_entities() to obtain the canonical entity_id.
-      - Aliases are resolved automatically — pass any known alias.
+    WHEN TO USE: any question about a specific person or how a relationship changed.
+    For the full story of an event, take its date to get_summary or get_raw_entry.
 
-    DO NOT USE without first calling list_entities() to get the correct canonical ID.
-
-    ARGS:
-      entity_id:   Canonical ID or alias from list_entities(). Required.
-      as_of_date:  ISO date "YYYY-MM-DD". If set, hides evidence after this date
-                   (use when answering questions framed in the past, e.g. "as of
-                   last March, what did I think of X?").
-      mode:        Controls how much data is returned:
-                     "full"     — arc summary + full evidence log (default, use normally).
-                     "arc"      — relationship arc narrative only; use when the user
-                                  wants an overview or history of the relationship.
-                     "mentions" — chronological evidence quotes only; use when the
-                                  user wants specific moments or proof of something.
-
-    RETURNS:
-      JSON with `arc_summary` (narrative text) and/or `evidence_log` (list of
-      timestamped entries). Use arc_summary to answer broad questions; drill into
-      evidence_log for specific events.
+    RETURNS: JSON with `arc_summary` and/or `evidence_log`. An entry's `valid_from` is the diary day
+    it comes from, unless `source_entries` lists other days. If the log is cut off, `next` says how
+    to get the rest.
     """
-    if mode not in ("full", "arc", "mentions"):
+    if mode not in ENTITY_MODES:
         return f"ERROR: Unknown mode '{mode}'. Valid: 'full', 'arc', 'mentions'."
+    if error := check_paging(max_chars, offset):
+        return error
 
     try:
+        as_of = parse_date_bound(as_of_date, "as_of_date", end=True)
         conn = _get_db()
-    except RuntimeError as e:
-        return f"ERROR: {e}"
-
-    # Step 1: exact ID match
-    profile = None
-    try:
         profile = db_get_entity_profile(conn, entity_id)
+        if profile is None:
+            all_profiles = list_entity_profiles(conn)
+            profile = find_entity(entity_id, all_profiles)
+            if profile is None:
+                return entity_not_found(entity_id, all_profiles)
+    except (ValueError, RuntimeError) as e:
+        return f"ERROR: {e}"
     except DatabaseError:
         return f"ERROR: Database error while retrieving entity profile for '{entity_id}'."
 
-    # Step 2: alias fallback (silent — no extra tool call needed)
-    if profile is None:
-        try:
-            all_profiles = list_entity_profiles(conn)
-        except DatabaseError:
-            return "ERROR: Database error while searching aliases."
+    # The ID shows whom a nickname resolved to; the aliases are useful search terms.
+    result: dict[str, Any] = {"id": profile.id}
+    if profile.aliases:
+        result["aliases"] = profile.aliases
+    if mode in ("full", "arc"):
+        result["arc_summary"] = profile.relationship_arc_summary
+        if not profile.relationship_arc_summary:
+            result["arc_note"] = "No arc narrative exists for this person. Use the evidence log (mode='mentions')."
+    if mode in ("full", "mentions"):
+        result |= page_evidence(profile.to_dict()["timestamped_knowledge"], as_of, max_chars, offset)
+    return to_json(result)
 
-        entity_lower = entity_id.lower()
-        for p in all_profiles:
-            if entity_lower in [a.lower() for a in p.aliases]:
-                profile = p
-                break
 
-    # Step 3: not found
-    if profile is None:
-        return (
-            f"ERROR: Entity ID or alias '{entity_id}' not found. "
-            f"Call list_entities() to see available IDs."
-        )
+@mcp.tool(structured_output=False)
+def get_summary(
+    level: LevelParam,
+    target_dates: Annotated[
+        StringList,
+        Field(
+            description='Period starts: day/week "2024-11-04", month "2024-11", year "2024". '
+            "Batch several in one call."
+        ),
+    ],
+    fields: Annotated[
+        OptionalStringList,
+        Field(
+            description='Return only these fields, e.g. ["summary","key_events","scalar_metrics"]. '
+            "Much smaller; good for scanning many periods."
+        ),
+    ] = None,
+    max_chars: MaxChars = DEFAULT_MAX_CHARS,
+) -> str:
+    """
+    Reads AI-written diary summaries of days, weeks, months or years.
 
-    # Build response from the resolved profile
+    This is the main source for most questions. One summary is roughly 2,000-6,000 tokens.
+
+    WHEN TO USE: any question about a period ("how was my January?", "what was 2023 like?").
+    Start one level above the question and go down only as far as needed. Each summary's
+    `source_units` lists the periods one level down: pass them to the next call.
+    Not for keywords (search_full_text) or people (get_entity_profile).
+
+    You can request likely dates without listing them first. A period that does not exist returns
+    "not_found" with a `smart_fallback_hint` naming the nearest ones, or the week that contains it.
+
+    RETURNS: JSON array, one item per date: {request, status, data}. If the output limit is
+    reached, the last item has status "truncated" and says how to continue.
+    """
+    if level not in LEVELS:
+        return f"ERROR: Invalid level '{level}'. Choose 'day', 'week', 'month', 'year'."
+    if error := check_paging(max_chars):
+        return error
+    target_dates = as_list(target_dates)
+    if not target_dates:
+        return "ERROR: target_dates is empty. Pass at least one period, e.g. [\"2024-11\"] for level 'month'."
+    if fields is not None:
+        fields = as_list(fields)
+        if unknown := [name for name in fields if name not in SUMMARY_FIELDS]:
+            return f"ERROR: Unknown fields: {', '.join(unknown)}. Valid: {', '.join(SUMMARY_FIELDS)}."
+
     try:
-        profile_dict = profile.to_dict()
-        all_entries = profile_dict.get("timestamped_knowledge", [])
+        conn = _get_db()
+        available_periods = db_list_summaries(conn, level)
+        week_ends = list_week_ends(conn) if level == "week" else None
+    except RuntimeError as e:
+        return f"ERROR: {e}"
+    except DatabaseError as e:
+        return f"ERROR: Could not list summaries: {e}"
 
-        if as_of_date:
-            entries_up_to = [e for e in all_entries if e.get("valid_from", "") <= as_of_date]
+    responses: list[dict[str, Any]] = []
+    used, budget = 0, char_budget(max_chars)
+    metadata_note_due = fields is None
+    for position, period in enumerate(target_dates):
+        item: dict[str, Any] = {"request": period}
+        try:
+            summary = db_get_summary(conn, level, period)
+        except DatabaseError as e:
+            # One damaged record should not cost the agent the other periods.
+            item |= {"status": "error", "error": str(e)}
         else:
-            entries_up_to = all_entries
+            if summary is None:
+                hint = missing_period_hint(level, period, available_periods, week_ends)
+                item |= {"status": "not_found", "smart_fallback_hint": hint}
+            else:
+                item |= {"status": "success", **compact_summary(summary, fields)}
+                if metadata_note_due:
+                    item["omitted"] = f"Processing metadata; to see it, pass fields={list(SUMMARY_METADATA_FIELDS)}"
+                    metadata_note_due = False
 
-        result = {}
-        if mode in ("full", "arc"):
-            result["arc_summary"] = profile_dict.get("relationship_arc_summary", "(no arc generated)")
-        if mode in ("full", "mentions"):
-            result["evidence_log"] = entries_up_to
+        used += len(to_json(item)) + 1
+        if responses and used > budget:
+            responses.append(summary_truncation(target_dates, position))
+            break
+        responses.append(item)
 
-        return json.dumps(result, indent=2)
+    return to_json(responses)
 
-    except Exception as e:
-        return f"ERROR: Could not read profile. Details: {str(e)}"
 
-@mcp.tool()
-def get_summary(level: str, target_dates: list[str]) -> str:
+@mcp.tool(structured_output=False)
+def list_summary_files(level: LevelParam, date_from: DateFrom = None, date_to: DateTo = None) -> str:
     """
-    Retrieves one or more AI-generated diary summaries at a chosen time level.
+    Lists which summaries exist at a level, as period starts to pass to get_summary.
 
-    Summaries are your primary source of information — they are structured, rich
-    digests that cover the vast majority of what you need for most queries.
-    Use get_diary_architecture_help() to determine the correct depth for your
-    query scope before deciding what to fetch next.
+    WHEN TO USE: to see how far the diary reaches or where it has gaps. You do not need it before
+    every get_summary call. For days and weeks, pass date_from/date_to; the full day list is long.
 
-    WHEN TO USE:
-      - When the user asks about a specific past period: "How was my January?",
-        "What happened in 2023?", "How was that week I was sick?"
-      - When the user asks "what was I like back then?", "how have I changed
-        since [period]?", or "what was going on in my life during [timeframe]?"
-      - ALWAYS batch multiple dates into a single call (pass a list) rather than
-        making repeated single-date calls.
-
-    DEPTH GUIDE — scope-appropriate next steps after this call:
-      After reading a YEAR summary   → read all MONTH summaries for that year;
-                                       then week summaries for the 2–3 most
-                                       significant months only.
-      After reading a MONTH summary  → read all WEEK summaries in that month;
-                                       then day summaries for 1–2 notable days
-                                       per week (flagged by key_events or
-                                       scalar_metrics ≤ 3 or ≥ 8).
-      After reading a WEEK summary   → read ALL DAY summaries for that week;
-                                       then raw entries for 1–2 stand-out days.
-      After reading a DAY summary    → read the raw entry for that day
-                                       (always, for day-scope queries).
-
-    DO NOT USE without first calling list_summary_files(level) to verify which
-    filenames actually exist. Do NOT guess or invent dates.
-    DO NOT use for keyword or topic searches — use search_full_text instead.
-    DO NOT use to look up a person — use get_entity_profile instead.
-
-    ARGS:
-      level:        Granularity of summary to fetch. One of:
-                      "day"   — a single calendar day.
-                      "week"  — a week period.
-                      "month" — a full calendar month.
-                      "year"  — a full calendar year.
-      target_dates: List of period start strings as returned by list_summary_files.
-                    Examples:
-                      Months : ["2021-03", "2021-05", "2021-06"]
-                      Years  : ["2021", "2022"]
-                      Days   : ["2024-11-08"]
-
-    RETURNS:
-      JSON array — one entry per requested date. Each entry has `status` ("success"
-      or "not_found") and either `data` (the full summary object) or
-      `smart_fallback_hint` (the nearest available dates to retry with).
-      If status is "not_found", READ the smart_fallback_hint and retry with the
-      suggested date instead of giving up.
+    RETURNS: JSON with `level`, `total_files` and `files`. With a date range, `files` holds every
+    period that overlaps it.
     """
-    if level not in ("day", "week", "month", "year"):
+    if level not in LEVELS:
         return f"ERROR: Invalid level '{level}'. Choose 'day', 'week', 'month', 'year'."
 
     try:
+        start, end = parse_date_range(date_from, date_to)
         conn = _get_db()
-    except RuntimeError as e:
+        periods = db_list_summaries(conn, level, start, end)
+        if not periods:
+            return f"No summaries found at the '{level}' level" + _available_range(db_list_summaries(conn, level))
+    except (ValueError, RuntimeError) as e:
         return f"ERROR: {e}"
-
-    try:
-        available_periods = db_list_summaries(conn, level)
     except DatabaseError as e:
         return f"ERROR: Could not list summaries: {e}"
-    
-    responses = []
-    
-    for period_start in target_dates:
-        summary = db_get_summary(conn, level, period_start)
-        if summary is not None:
-            responses.append({
-                "request": period_start,
-                "status": "success",
-                "data": summary.to_dict()
-            })
-        else:
-            prev_f, next_f = get_closest_files(period_start, available_periods)
-            msg = f"No summary found at {level} level for '{period_start}'."
-            if prev_f or next_f:
-                msg += f" Closest available periods are: PREVIOUS=({prev_f or 'None'}), NEXT=({next_f or 'None'})."
-            else:
-                msg += " No summaries exist at this level."
-            
-            responses.append({
-                "request": period_start,
-                "status": "not_found",
-                "smart_fallback_hint": msg
-            })
-            
-    return json.dumps(responses, indent=2)
+    return to_json({"level": level, "total_files": len(periods), "files": periods})
 
-@mcp.tool()
-def list_summary_files(level: str) -> str:
+
+@mcp.tool(structured_output=False)
+def list_raw_files(date_from: DateFrom = None, date_to: DateTo = None) -> str:
     """
-    Lists all available summary period starts for a given time level — your navigation compass.
+    Lists the days that have raw diary entries.
 
-    WHEN TO USE:
-      - ALWAYS call this before calling get_summary to discover which periods exist.
-      - When the user asks "what years do you have data for?", "which months are
-        available?", or "how far back does my diary go?"
-      - When you need to enumerate a range of periods to batch-fetch.
+    WHEN TO USE: "which days did I write?", or to check the coverage of a period. Pass
+    date_from/date_to; the full list is long. You do not need it before get_raw_entry.
 
-    DO NOT skip this step and guess periods — missing entries return "not_found"
-    and waste a round-trip. Call this first, always.
-
-    CHOOSING THE RIGHT LEVEL TO LIST:
-      - For year- or month-scope queries, list at "month" or "week" level — you
-        rarely need to enumerate every individual day for a broad query.
-      - Only list at "day" level when you have already narrowed to a specific week
-        or when the query is day-scope. Listing all days for a month-range query
-        returns 20–30 entries you will likely not need to read.
-
-    ARGS:
-      level: Granularity level. One of "day", "week", "month", or "year".
-
-    RETURNS:
-      JSON object with `level`, `total_files`, and `files` (sorted list of period start
-      strings). Pass these exact strings to get_summary's `target_dates`.
-      Example for level="month": ["2021-03", "2021-05", "2021-06"]
+    RETURNS: JSON with `total_files` and `files` ("YYYY-MM-DD" strings).
     """
-    if level not in ("day", "week", "month", "year"):
-        return f"ERROR: Invalid level '{level}'."
-
     try:
+        start, end = parse_date_range(date_from, date_to)
         conn = _get_db()
-    except RuntimeError as e:
+        dates = list_raw_dates(conn, start, end)
+        if not dates:
+            return "No raw entries found" + _available_range(list_raw_dates(conn))
+    except (ValueError, RuntimeError) as e:
         return f"ERROR: {e}"
-
-    try:
-        periods = db_list_summaries(conn, level)
     except DatabaseError as e:
-        return f"ERROR: Could not list summaries: {e}"
-    
-    if not periods:
-        return f"No summaries found at the '{level}' level."
-        
-    return json.dumps({
-        "level": level,
-        "total_files": len(periods),
-        "files": periods
-    }, indent=2)
-
-@mcp.tool()
-def list_raw_files() -> str:
-    """
-    Lists all available raw entry dates — one per diary day.
-
-    WHEN TO USE:
-      - Always call this before get_raw_entry to verify a date has raw logs.
-      - When the user asks "what days did we talk?", "do you have logs from
-        [specific date]?", or when you need to know the date coverage of raw data.
-
-    DO NOT call get_raw_entry without checking this list first — raw entries are
-    large and a "not_found" wastes significant context.
-
-    RETURNS:
-      JSON object with `total_files` and `files` (sorted list of "YYYY-MM-DD"
-      date strings). Use these exact strings in get_raw_entry's `target_dates`.
-    """
-    try:
-        conn = _get_db()
-    except RuntimeError as e:
-        return f"ERROR: {e}"
-
-    try:
-        cursor = conn.execute("SELECT DISTINCT date FROM raw_entry ORDER BY date ASC")
-        dates = [row[0] for row in cursor.fetchall()]
-    except (sqlite3.Error, DatabaseError) as e:
         return f"ERROR: Could not list raw entry dates: {e}"
-
-    if not dates:
-        return "No raw entries found."
-        
-    return json.dumps({
-        "total_files": len(dates),
-        "files": dates
-    }, indent=2)
-
-@mcp.tool()
-def get_raw_entry(target_dates: list[str]) -> str:
-    """
-    Retrieves the verbatim, unprocessed chat logs for specific days — the deepest dive available.
-
-    WHEN TO USE:
-      - For DAY-SCOPE queries: always read the raw entry for the target day —
-        it is the primary source for any question about a specific date.
-      - For WEEK-SCOPE queries: read raw entries for 1–2 days that stand out
-        based on key_events or direct relevance to the user's question.
-      - When the user explicitly asks for exact words: "what exactly did I say
-        about X?", "can you show me what I wrote on [date]?"
-      - When a day summary hints at a pivotal event that cannot be adequately
-        described from the summary narrative alone.
-
-    DO NOT USE for broad or exploratory queries — always read summaries first
-    and drill to a specific date before fetching raw entries. Raw entries are
-    large; fetching many at once will exhaust context rapidly.
-    DO NOT call without first verifying the date exists via list_raw_files().
-
-    ARGS:
-      target_dates: List of date strings to fetch (batch multiple dates in one call).
-                    Example: get_raw_entry(["2024-11-08", "2024-11-09"])
-
-    RETURNS:
-      JSON array — one entry per requested date. Each entry has `status` ("success"
-      or "not_found") and either `data` (full chat log) or `smart_fallback_hint`
-      (nearest available dates). If "not_found", use the fallback hint to retry.
-    """
-    try:
-        conn = _get_db()
-    except RuntimeError as e:
-        return f"ERROR: {e}"
-
-    try:
-        cursor = conn.execute("SELECT DISTINCT date FROM raw_entry ORDER BY date ASC")
-        available_dates = [row[0] for row in cursor.fetchall()]
-    except (sqlite3.Error, DatabaseError) as e:
-        return f"ERROR: Could not query raw entries: {e}"
-
-    responses = []
-    
-    for query_date in target_dates:
-        
-        entries = get_raw_entries_by_date(conn, query_date)
-        if entries:
-            entry_dicts = [
-                {
-                    "time": e.time,
-                    "source": e.source,
-                    "source_file": e.source_file,
-                    "role": e.role,
-                    "text": e.text
-                }
-                for e in entries
-            ]
-            responses.append({
-                "request": query_date,
-                "status": "success",
-                "data": {
-                    "date": query_date,
-                    "entries": entry_dicts
-                }
-            })
-        else:
-            prev_f, next_f = get_closest_files(query_date, available_dates)
-            msg = f"No raw entry chat log found for '{query_date}'."
-            if prev_f or next_f:
-                msg += f" Closest available dates are: PREVIOUS=({prev_f or 'None'}), NEXT=({next_f or 'None'})."
-            else:
-                msg += " No raw entries exist."
-
-            responses.append({
-                "request": query_date,
-                "status": "not_found",
-                "smart_fallback_hint": msg
-            })
-
-    return json.dumps(responses, indent=2)
+    return to_json({"total_files": len(dates), "files": dates})
 
 
-@mcp.tool()
-def search_full_text(
-    query: str,
-    scope: str = "user",
-    fuzzy_threshold: int = 80,
-    context_chars: int = 150,
-    date_from: Optional[str] = None,
-    date_to: Optional[str] = None,
-    limit: int = 50,
+@mcp.tool(structured_output=False)
+def get_raw_entry(
+    target_dates: Annotated[StringList, Field(description='Days, e.g. ["2024-11-08"].')],
+    role: Annotated[
+        str,
+        Field(
+            description="'user' = only the user's own messages. Usually far smaller than 'all', "
+            "which includes the AI assistant's replies.",
+            json_schema_extra={"enum": list(RAW_ROLES)},
+        ),
+    ] = "all",
+    max_chars: MaxChars = DEFAULT_MAX_CHARS,
+    offset: Annotated[
+        int, Field(description="Characters of the first date to skip. Use the value a truncated response gives.")
+    ] = 0,
 ) -> str:
     """
-    Full-text search across all diary data using the database's search index — like Ctrl+F for the entire dataset.
+    Reads the verbatim diary messages of specific days: the user's words and the AI's replies.
 
-    WHEN TO USE:
-      - When the user asks "did I ever mention X?", "have I talked about Y before?",
-        "when did I first bring up Z?"
-      - When looking for a topic, place, concept, or name that might not appear
-        in structured summary tags or event lists.
-      - Use scope="user" (the default) when the user asks what THEY said or felt —
-        this filters out AI assistant replies and returns only the user's own words.
-      - Use scope="summaries" for faster, lower-noise results when exact phrasing
-        is less important than thematic coverage.
+    WHEN TO USE: questions about one specific day, exact quotes, or a key event that the day
+    summary does not explain. Read the day summary first. A typical day is about 5,000 tokens, but
+    some exceed 200,000, so request few days and prefer role="user".
 
-    DO NOT USE to retrieve a full day or period — use get_summary or get_raw_entry.
-    DO NOT USE to look up a person's relationship arc — use get_entity_profile.
-    USE ONLY FOR SINGLE WORD SEARCHES. Correct usage: "vacation". Incorrect usage: "summer vacation cottage"
+    User messages can contain pasted text, including AI output. Check before quoting them as the
+    user's own thoughts.
 
-    ARGS:
-      query:           Word or short phrase to search for (e.g. "burnout", "alumni").
-      scope:           What corpus to search. Choose based on the user's intent:
-                         "user"      — (default) raw entries, user's words ONLY;
-                                       best for "did I ever say/feel/think X?"
-                         "all"       — raw entries + all summary levels; broadest.
-                         "raw"       — verbatim raw chat logs (user + AI replies).
-                         "summaries" — all summary levels only (faster, less noise).
-                         "day" | "week" | "month" | "year" — one summary level only.
-      fuzzy_threshold: Match sensitivity, 0–100 (default 80). Note: FTS5-based search
-                       uses stemmer matching (e.g. "running" matches "run") — this
-                       parameter is accepted for backward compatibility but not applied.
-      context_chars:   Characters of surrounding text shown on each side of a match.
-                       Increase to 300+ when you need more surrounding context.
-      date_from:       "YYYY-MM-DD" — restrict search to files on or after this date.
-      date_to:         "YYYY-MM-DD" — restrict search to files on or before this date.
-      limit:           Max results to return (default 50). Raise if needed; lower
-                       to reduce context consumption when results are too many.
-
-    RETURNS:
-      JSON with `total_hits`, `files_scanned`, `truncated` flag, and a `results`
-      array. Each result contains: `matched_word`, `score`, `level`, `date`,
-      and `context` (the surrounding text snippet with the match highlighted as
-      >>word<<). If `truncated` is true, narrow the search with date_from/date_to
-      or use a more specific query.
+    RETURNS: JSON array, one item per date: {request, status, data: {date, entries}}. Missing days
+    are "not_found" with the nearest dates in `smart_fallback_hint`. If the output limit is
+    reached, the last item has status "truncated" and gives the offset to continue from.
     """
+    if role not in RAW_ROLES:
+        return f"ERROR: Unknown role '{role}'. Valid: 'all', 'user', 'assistant'."
+    if error := check_paging(max_chars, offset):
+        return error
+    target_dates = as_list(target_dates)
+    if not target_dates:
+        return "ERROR: target_dates is empty. Pass at least one day, e.g. [\"2024-11-08\"]."
+
+    responses: list[dict[str, Any]] = []
+    budget = char_budget(max_chars)
     try:
         conn = _get_db()
+        available_dates = list_raw_dates(conn)
+        for position, day in enumerate(target_dates):
+            if budget <= 0:
+                responses.append(raw_truncation(target_dates, position, 0, None, role))
+                break
+            entries = get_raw_entries_by_date(conn, day)
+            if not entries:
+                hint = missing_period_hint("day", day, available_dates)
+                responses.append({"request": day, "status": "not_found", "smart_fallback_hint": hint})
+                budget -= len(hint)
+                continue
+
+            wanted = [e for e in entries if role in ("all", e.role)]
+            day_chars = sum(len(e.text) for e in wanted)
+            # offset belongs to the first date only; later days start at the top.
+            skip = offset if position == 0 else 0
+            page, stopped_at = page_raw_day(wanted, skip, budget)
+            budget -= sum(len(e["text"]) + RAW_ENTRY_OVERHEAD_CHARS for e in page)
+
+            item: dict[str, Any] = {"request": day, "status": "success", "data": {"date": day, "entries": page}}
+            if len(wanted) < len(entries):
+                item["omitted"] = f"{len(entries) - len(wanted)} messages by other roles; role='all' shows them"
+            if skip and skip >= day_chars:
+                item["note"] = f"offset={skip} is past the end of this day ({day_chars} characters)."
+            responses.append(item)
+            if stopped_at is not None:
+                responses.append(raw_truncation(target_dates, position, stopped_at, day_chars, role))
+                break
     except RuntimeError as e:
-        return json.dumps({"error": str(e)})
+        return f"ERROR: {e}"
+    except DatabaseError as e:
+        return f"ERROR: Could not query raw entries: {e}"
 
-    # Build FTS5 query with prefix matching
-    fts_query = " OR ".join(f"{word}*" for word in query.strip().split())
-    if not fts_query:
-        return json.dumps({"query": query, "scope": scope, "total_hits": 0, "files_scanned": 0, "results": []})
+    return to_json(responses)
 
-    # Build source_type filter based on scope
-    scope_conditions = []
-    if scope == "user":
-        # Find raw entries where role == 'user' using LIKE (works on plain tables)
-        like_pattern = f"%{query}%"
-        try:
-            cursor = conn.execute("""
-                SELECT re.date AS entry_date, re.text, re.role
-                FROM raw_entry re
-                WHERE re.role = 'user' AND re.text LIKE ?
-                ORDER BY re.date ASC
-                LIMIT ?
-            """, (like_pattern, limit))
-            raw_hits = cursor.fetchall()
-        except sqlite3.Error:
-            return json.dumps({"error": "FTS5 index not found. Run rebuild_fts_index() first."})
 
-        results = []
-        for row in raw_hits:
-            date_str, text, role = row
-            matched_lower = query.lower()
-            idx = text.lower().find(matched_lower)
-            if idx >= 0:
-                start = max(0, idx - context_chars)
-                end = min(len(text), idx + len(query) + context_chars)
-                before = " ".join(text[start:idx].split())
-                after = " ".join(text[idx + len(query):end].split())
-                matched_word = text[idx:idx + len(query)]
-                results.append({
-                    "matched_word": matched_word,
-                    "score": 100,
-                    "level": "raw",
-                    "date": date_str,
-                    "context": f"...{before} >>{matched_word}<< {after}..."
-                })
+@mcp.tool(structured_output=False)
+def search_full_text(
+    query: Annotated[str, Field(description="One distinctive word works best.")],
+    scope: Annotated[
+        str,
+        Field(
+            description="'user' = the user's own messages; 'raw' = messages by user and AI; "
+            "'summaries' = all summary levels, or one of day/week/month/year; 'all' = everything.",
+            json_schema_extra={"enum": list(SEARCH_SCOPES)},
+        ),
+    ] = "user",
+    fuzzy_threshold: Annotated[int, Field(description="Ignored; kept for compatibility.")] = 80,
+    context_chars: Annotated[int, Field(description="Characters shown on each side of a match.")] = 150,
+    date_from: DateFrom = None,
+    date_to: DateTo = None,
+    limit: Annotated[int, Field(description="Max results per page; 0 = only count.")] = 50,
+    offset: Annotated[int, Field(description="Results to skip, for paging.")] = 0,
+) -> str:
+    """
+    Finds every place a word appears in the diary, with a short excerpt and date for each.
 
-        total = len(results)
-        truncated = total > limit
-        displayed = results[:limit]
-        result = {
-            "query": query, "scope": scope, "fuzzy_threshold": fuzzy_threshold,
-            "date_from": date_from, "date_to": date_to, "files_scanned": total,
-            "total_hits": total, "results_shown": len(displayed), "truncated": truncated,
-            "results": displayed,
-        }
-        if truncated:
-            result["note"] = f"Results truncated to {limit}. Use date_from/date_to or a more specific query to narrow."
-        return json.dumps(result, indent=2)
+    WHEN TO USE: "did I ever mention X?", "when did I first bring up Y?", or to find the dates of
+    a topic. Then read those dates with get_summary or get_raw_entry.
 
-    # For non-"user" scopes, use FTS5 content_fts table
-    source_type_map = {
-        "raw": ("raw",),
-        "summaries": ("summary_day", "summary_week", "summary_month", "summary_year"),
-        "day": ("summary_day",),
-        "week": ("summary_week",),
-        "month": ("summary_month",),
-        "year": ("summary_year",),
-        "all": ("raw", "summary_day", "summary_week", "summary_month", "summary_year"),
-    }
+    MATCHING depends on scope:
+      - "user": the query as one exact phrase, also inside longer words; oldest first.
+      - other scopes: entries with any word that starts with a query word; most relevant first.
+    There is no synonym or typo matching. Try related words, in every language the user writes in.
 
-    if scope not in source_type_map:
-        return json.dumps({"error": f"Unknown scope '{scope}'.", "valid_scopes": sorted(source_type_map.keys())})
-
-    source_types = source_type_map[scope]
-    placeholders = ",".join("?" for _ in source_types)
-
-    fts_conn = conn.execute("PRAGMA database_list")
-    try:
-        params = list(source_types) + [fts_query, limit]
-        fts_sql = f"""
-            SELECT source_type, source_id, date, snippet(content_fts, 0, '>>', '<<', '...', 64)
-            FROM content_fts
-            WHERE source_type IN ({placeholders}) AND content_fts MATCH ?
-            ORDER BY rank
-            LIMIT ?
-        """
-        cursor = conn.execute(fts_sql, params)
-        rows = cursor.fetchall()
-    except sqlite3.OperationalError as e:
-        return json.dumps({"error": f"FTS5 search failed: {e}"})
-
-    results = []
-    for source_type, source_id, date_str, snippet_text in rows:
-        level_label = "raw" if source_type == "raw" else source_type.replace("summary_", "")
-
-        results.append({
-            "matched_word": query,
-            "score": 100,
-            "level": level_label,
-            "date": date_str,
-            "context": snippet_text
+    RETURNS: JSON with `total_hits` (all matches, not just those shown), `truncated`, and `results`
+    of {level, date, context}, where >>word<< marks the match. When truncated, `note` gives the
+    next offset and `hits_by_year` shows where to narrow. An `index_warning` means that some
+    entries could not be searched: do not conclude that something was never mentioned.
+    """
+    query = query.strip()
+    if scope not in SEARCH_SCOPES:
+        return to_json({"error": f"Unknown scope '{scope}'.", "valid_scopes": list(SEARCH_SCOPES)})
+    if limit < 0 or offset < 0 or context_chars < 0:
+        return to_json({"error": "limit, offset and context_chars cannot be negative."})
+    if not query:
+        return to_json({
+            "query": query, "scope": scope, "total_hits": 0, "truncated": False,
+            "note": "The query is empty. Pass a word to search for.", "results": [],
         })
 
-    total = len(results)
-    truncated = total > limit
-    displayed = results[:limit]
-    result = {
-        "query": query, "scope": scope, "fuzzy_threshold": fuzzy_threshold,
-        "date_from": date_from, "date_to": date_to, "files_scanned": total,
-        "total_hits": total, "results_shown": len(displayed), "truncated": truncated,
-        "results": displayed,
+    warning = None
+    try:
+        start, end = parse_date_range(date_from, date_to)
+        conn = _get_db()
+        if scope == "user":
+            dates, results = search_user_messages(conn, query, start, end, context_chars, limit, offset)
+        else:
+            sources = SEARCH_SCOPES[scope]
+            dates, results = search_index(conn, query, sources, start, end, context_chars, limit, offset)
+            warning = describe_unindexed(_get_unindexed(conn), sources, start, end)
+    except (ValueError, RuntimeError) as e:
+        return to_json({"error": str(e)})
+    except sqlite3.Error as e:
+        return to_json({"error": f"Search failed: {e}"})
+
+    total, shown_to = len(dates), offset + len(results)
+    response: dict[str, Any] = {
+        "query": query, "scope": scope, "total_hits": total, "truncated": shown_to < total,
     }
-    if truncated:
-        result["note"] = f"Results truncated to {limit}. Use date_from/date_to or a more specific query to narrow."
-    return json.dumps(result, indent=2)
+    if warning:
+        response["index_warning"] = warning
+    if total == 0:
+        response["note"] = _no_match_advice(query, scope, bool(start or end))
+    elif shown_to < total:
+        # limit=0 asks only for the count, so there is no next page to offer.
+        if limit:
+            response["note"] = (
+                f"Showing {len(results)} of {total} hits. Next page: offset={shown_to}. "
+                "Or narrow with date_from/date_to."
+            )
+        response["hits_by_year"] = hits_per_year(dates)
+    elif not results:
+        response["note"] = f"offset={offset} is past the last hit."
+    response["results"] = results
+    return to_json(response)
 
 
 # @mcp.tool()  # TEMPORARILY DISABLED to prevent LLM confusion
@@ -994,20 +718,60 @@ def scan_narrative_threads(level: str = "month") -> str:
     }, indent=2)
 
 
-if __name__ == "__main__":
+HTTP_HOST = "0.0.0.0"
+HTTP_PORT = 8008
+
+
+def run_http(password: str) -> None:
+    """Serve the tools over streamable HTTP, for web and network clients.
+
+    Args:
+        password: Shared secret that every request must carry as a Bearer token.
+    """
     import uvicorn
     from mcp.server.transport_security import TransportSecuritySettings
-    
+
     mcp.settings.transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=False,
         allowed_hosts=["*"],
-        allowed_origins=["*"]
+        allowed_origins=["*"],
     )
     mcp.settings.stateless_http = True  # match Open WebUI's connect-per-request pattern
-    
-    print("[Diary MCP] Starting Streamable HTTP server on http://0.0.0.0:8008/mcp ...")
-    uvicorn.run(
-        mcp.streamable_http_app(),
-        host="0.0.0.0",
-        port=8008,
+
+    print(f"[Diary MCP] Starting Streamable HTTP server on http://{HTTP_HOST}:{HTTP_PORT}/mcp ...")
+    app = BearerAuthMiddleware(mcp.streamable_http_app(), password)
+    uvicorn.run(app, host=HTTP_HOST, port=HTTP_PORT)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Start the server in the requested mode.
+
+    Args:
+        argv: Command-line arguments, or None to read them from the command line.
+    """
+    global _DB_PATH
+    parser = argparse.ArgumentParser(description="Diary MCP server.")
+    parser.add_argument(
+        "--mode", choices=("http", "stdio"), default="http",
+        help="http (default) serves the network on port 8008 and needs a password; "
+        "stdio is for clients that start the server",
     )
+    mode = parser.parse_args(argv).mode
+    try:
+        _DB_PATH = resolve_db_path(os.environ.get(DB_PATH_ENV))
+    except FileNotFoundError as error:
+        parser.error(str(error))
+
+    if mode == "stdio":
+        # stdout carries the protocol here, so nothing else may be printed to it.
+        mcp.run(transport="stdio")
+    else:
+        try:
+            password = resolve_password(BASE_DIR.parent / ".env")
+        except MissingPasswordError as error:
+            parser.error(str(error))
+        run_http(password)
+
+
+if __name__ == "__main__":
+    main()

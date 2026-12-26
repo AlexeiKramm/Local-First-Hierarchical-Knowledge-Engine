@@ -1,7 +1,7 @@
 """
 tab_run.py
 ==========
-Tab 2 â€” Run.
+Tab 2 — Run.
 
 Features:
   - API Endpoint URL + optional API key (for OpenRouter / cloud providers)
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import threading
 import tkinter as tk
+from contextlib import closing
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
@@ -28,7 +29,7 @@ from .app import DARK
 def _project_root() -> Path:
     """Return the project root (the inner diary_core git repo directory)."""
     # This file is at: <root>/diary_core/gui/tab_run.py
-    return Path(__file__).resolve().parents[3]
+    return Path(__file__).resolve().parents[2]
 
 
 class RunTab(ttk.Frame):
@@ -41,7 +42,7 @@ class RunTab(ttk.Frame):
         self._build()
 
     def _build(self):
-        # â”€â”€ API Endpoint settings â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── API Endpoint settings ──────────────────────────────────────────────
         srv_frame = ttk.LabelFrame(self, text="API Endpoint", padding=10)
         srv_frame.pack(fill="x", padx=14, pady=(14, 6))
 
@@ -77,7 +78,7 @@ class RunTab(ttk.Frame):
         self.model_combo = ttk.Combobox(srv_frame, textvariable=self.model_var, width=42)
         self.model_combo.grid(row=3, column=1, padx=8, sticky="w", pady=(6, 0))
 
-        # â”€â”€ Concurrency â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Concurrency ────────────────────────────────────────────────────────
         conc_frame = ttk.LabelFrame(self, text="Concurrency", padding=10)
         conc_frame.pack(fill="x", padx=14, pady=(0, 6))
 
@@ -91,13 +92,13 @@ class RunTab(ttk.Frame):
         tk.Label(conc_frame, textvariable=self.concurrency_var, bg=DARK["bg"], fg=DARK["accent"],
                  font=("Helvetica", 10, "bold"), width=3).grid(row=0, column=2, sticky="w")
         tk.Label(conc_frame,
-                 text="1 = sequential (safe default) Â· 5-10 = recommended for OpenRouter Â· "
+                 text="1 = sequential (safe default) · 5-10 = recommended for OpenRouter · "
                       "days processed in parallel, weeks/months/year stay sequential",
                  bg=DARK["bg"], fg=DARK["fg2"], font=("Helvetica", 8, "italic"),
                  wraplength=560, justify="left",
                  ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 0))
 
-        # â”€â”€ Context window & token budget â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Context window & token budget ──────────────────────────────────────
         ctx_frame = ttk.LabelFrame(self, text="Context Window & Token Budget", padding=10)
         ctx_frame.pack(fill="x", padx=14, pady=(0, 6))
 
@@ -114,7 +115,7 @@ class RunTab(ttk.Frame):
         self.max_tokens_var = tk.IntVar(value=16384)
         ttk.Spinbox(ctx_frame, from_=256, to=32768, increment=256,
                     textvariable=self.max_tokens_var, width=8).grid(row=0, column=3, padx=8, sticky="w")
-        tk.Label(ctx_frame, text="(default 16384 â‰ˆ 16k; OpenRouter supports up to 32k+ on most models)",
+        tk.Label(ctx_frame, text="(default 16384 ≈ 16k; OpenRouter supports up to 32k+ on most models)",
                  bg=DARK["bg"], fg=DARK["fg2"], font=("Helvetica", 8, "italic")
                  ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
 
@@ -126,7 +127,7 @@ class RunTab(ttk.Frame):
                  bg=DARK["bg"], fg=DARK["fg2"], font=("Helvetica", 8)
                  ).grid(row=2, column=2, columnspan=3, sticky="w", padx=(8, 0), pady=(6, 0))
 
-        # â”€â”€ Prompt template editor â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Prompt template editor ──────────────────────────────────────────────
         tmpl_frame = ttk.LabelFrame(self, text="Prompt Template Editor", padding=10)
         tmpl_frame.pack(fill="x", padx=14, pady=(0, 6))
 
@@ -144,7 +145,7 @@ class RunTab(ttk.Frame):
         self.tmpl_combo.bind("<<ComboboxSelected>>", self._on_template_selected)
 
         ttk.Button(tmpl_top, text="Reset to default", command=self._reset_template).pack(side="left", padx=4)
-        ttk.Button(tmpl_top, text="Load from fileâ€¦", command=self._load_template_file).pack(side="left", padx=4)
+        ttk.Button(tmpl_top, text="Load from file…", command=self._load_template_file).pack(side="left", padx=4)
 
         self.tmpl_text = tk.Text(tmpl_frame, height=10, bg=DARK["bg2"], fg=DARK["fg"],
                                  font=("Courier", 9), relief="flat",
@@ -152,8 +153,8 @@ class RunTab(ttk.Frame):
         self.tmpl_text.pack(fill="both", expand=True, pady=(6, 0))
         self._load_default_template()
 
-        # â”€â”€ Output directory â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-        out_frame = ttk.LabelFrame(self, text="Output Directory", padding=10)
+        # ── Output directory ────────────────────────────────────────────────────
+        out_frame = ttk.LabelFrame(self, text="Project Folder (summaries are stored in data/diary.db)", padding=10)
         out_frame.pack(fill="x", padx=14, pady=(0, 6))
         
         dir_top = ttk.Frame(out_frame)
@@ -162,23 +163,23 @@ class RunTab(ttk.Frame):
             value=str(_project_root())
         )
         ttk.Entry(dir_top, textvariable=self.output_dir_var, width=56).pack(side="left", fill="x", expand=True)
-        ttk.Button(dir_top, text="Browseâ€¦", command=self._browse_output).pack(side="left", padx=(8, 0))
+        ttk.Button(dir_top, text="Browse…", command=self._browse_output).pack(side="left", padx=(8, 0))
         
         self.cascade_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(out_frame, text="Cascade updates (recalculate upper levels if new days are added)",
                         variable=self.cascade_var).pack(anchor="w", pady=(8, 0))
 
-        # â”€â”€ Run controls â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Run controls ────────────────────────────────────────────────────────
         ctrl = ttk.Frame(self)
         ctrl.pack(fill="x", padx=14, pady=6)
-        self.start_btn  = ttk.Button(ctrl, text="â–¶  Start", command=self._start)
+        self.start_btn  = ttk.Button(ctrl, text="▶  Start", command=self._start)
         self.start_btn.pack(side="left", padx=(0, 6))
-        self.pause_btn  = ttk.Button(ctrl, text="â¸  Pause", command=self._toggle_pause, state="disabled")
+        self.pause_btn  = ttk.Button(ctrl, text="⏸  Pause", command=self._toggle_pause, state="disabled")
         self.pause_btn.pack(side="left", padx=6)
-        self.stop_btn   = ttk.Button(ctrl, text="â¹  Stop", command=self._stop, state="disabled")
+        self.stop_btn   = ttk.Button(ctrl, text="⏹  Stop", command=self._stop, state="disabled")
         self.stop_btn.pack(side="left", padx=6)
 
-        # â”€â”€ Progress â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Progress ─────────────────────────────────────────────────────────
         prog_frame = ttk.Frame(self)
         prog_frame.pack(fill="x", padx=14, pady=(0, 6))
         self.progress = ttk.Progressbar(prog_frame, mode="determinate", length=600)
@@ -188,7 +189,7 @@ class RunTab(ttk.Frame):
                  bg=DARK["bg"], fg=DARK["fg"], font=("Helvetica", 9), width=18, anchor="w"
                  ).pack(side="left", padx=8)
 
-        # â”€â”€ Log â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Log ──────────────────────────────────────────────────────────────
         log_frame = ttk.LabelFrame(self, text="Log", padding=8)
         log_frame.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.log_text = scrolledtext.ScrolledText(
@@ -198,7 +199,7 @@ class RunTab(ttk.Frame):
         )
         self.log_text.pack(fill="both", expand=True)
 
-    # â”€â”€ API / Server helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── API / Server helpers ───────────────────────────────────────────────────
 
     def _get_client(self):
         from diary_core.llm_client import LLMClient
@@ -251,13 +252,13 @@ class RunTab(ttk.Frame):
     def _test_connection(self):
         try:
             self._get_client().test_connection()
-            self.log("âœ“ Server is reachable.")
+            self.log("✓ Server is reachable.")
             messagebox.showinfo("Connection OK", "Server is reachable.")
         except Exception as exc:
-            self.log(f"âœ— Connection failed: {exc}")
+            self.log(f"✗ Connection failed: {exc}")
             messagebox.showerror("Connection failed", str(exc))
 
-    # â”€â”€ Template helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Template helpers ───────────────────────────────────────────────────────
 
     def _load_default_template(self):
         from diary_core.prompt_templates import TEMPLATES
@@ -280,14 +281,14 @@ class RunTab(ttk.Frame):
                 self.tmpl_text.delete("1.0", "end")
                 self.tmpl_text.insert("1.0", f.read())
 
-    # â”€â”€ Output â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Output ─────────────────────────────────────────────────────────────────
 
     def _browse_output(self):
         d = filedialog.askdirectory(title="Select output directory")
         if d:
             self.output_dir_var.set(d)
 
-    # â”€â”€ Run controls â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Run controls ───────────────────────────────────────────────────────────
 
     def _start(self):
         cfg_tab = self.app.config_tab
@@ -308,30 +309,30 @@ class RunTab(ttk.Frame):
     def _toggle_pause(self):
         if self._pause_event.is_set():
             self._pause_event.clear()
-            self.pause_btn.config(text="â¸  Pause")
-            self.log("â–¶ Resumed.")
+            self.pause_btn.config(text="⏸  Pause")
+            self.log("▶ Resumed.")
         else:
             self._pause_event.set()
-            self.pause_btn.config(text="â–¶  Resume")
-            self.log("â¸ Paused (will stop after current unit completes).")
+            self.pause_btn.config(text="▶  Resume")
+            self.log("⏸ Paused (will stop after current unit completes).")
 
     def _stop(self):
         self._stop_event.set()
         self._pause_event.clear()
-        self.log("â¹ Stop signal sent â€” waiting for current unit to finishâ€¦")
+        self.log("⏹ Stop signal sent — waiting for current unit to finish…")
 
     def _on_run_complete(self):
         self.start_btn.config(state="normal")
-        self.pause_btn.config(state="disabled", text="â¸  Pause")
+        self.pause_btn.config(state="disabled", text="⏸  Pause")
         self.stop_btn.config(state="disabled")
 
-    # â”€â”€ Worker â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Worker ─────────────────────────────────────────────────────────────────
 
     def _run_worker(self):
         try:
             self._do_run()
         except Exception as exc:
-            self.log(f"\nâœ— Unexpected error: {exc}")
+            self.log(f"\n✗ Unexpected error: {exc}")
             import traceback
             self.log(traceback.format_exc())
         finally:
@@ -342,13 +343,14 @@ class RunTab(ttk.Frame):
         from diary_core.llm_client import LLMClient
         from diary_core.progress_manager import ProgressManager
         from diary_core.summarizer import SummarizationConfig
-        from diary_core.hierarchy_builder import HierarchyBuilder
         from diary_core.token_estimator import context_window_from_label
+        from diary_core.search_index import refresh_search_index
+        from mcp_server.db import DatabaseError, get_db_connection, init_db
 
         cfg_tab = self.app.config_tab
 
         # Load input data
-        self.log("Loading diary dataâ€¦")
+        self.log("Loading diary data…")
         days = load_merged_json(cfg_tab.input_var.get().strip())
         target_range = cfg_tab.get_date_range()
 
@@ -357,7 +359,7 @@ class RunTab(ttk.Frame):
             self.log(f"  Target summary range: {target_range[0]} to {target_range[1]}")
 
         if not days:
-            self.log("âœ— No entries found in the selection.")
+            self.log("✗ No entries found in the selection.")
             return
 
         mode = cfg_tab.get_mode()
@@ -387,14 +389,25 @@ class RunTab(ttk.Frame):
             model_name=self.model_var.get().strip(),
             api_key=self.api_key_var.get().strip(),
         )
-        progress = ProgressManager(
-            output_dir=self.output_dir_var.get().strip(),
-            run_config={"mode": mode},
-        )
+        db_path = Path(self.output_dir_var.get().strip()) / "data" / "diary.db"
+        with closing(get_db_connection(db_path)) as conn:
+            init_db(conn)
+            try:
+                self._summarise(ProgressManager(conn), client, run_cfg, days, target_range)
+            finally:
+                try:
+                    refresh_search_index(conn, self.log)
+                except DatabaseError as exc:
+                    self.log(f"  ✗ {exc}. The summaries are saved. The next run tries again.")
 
+    def _summarise(self, progress, client, run_cfg, days, target_range):
+        """Run the pipeline and show the result."""
+        from diary_core.hierarchy_builder import HierarchyBuilder
+
+        concurrency = run_cfg.concurrency
         done = progress.status_summary()
         if done:
-            self.log(f"  Resuming: already completed â†’ {done}")
+            self.log(f"  Resuming: already completed → {done}")
 
         if concurrency > 1:
             self.log(f"  Concurrency: {concurrency} parallel requests (async)")
@@ -410,7 +423,7 @@ class RunTab(ttk.Frame):
             stop_event=self._stop_event,
         )
 
-        levels = cfg_tab.get_levels()
+        levels = self.app.config_tab.get_levels()
 
         target_days = [d for d in days if target_range[0] <= d.date <= target_range[1]] if target_range else days
         total_days = len(target_days)
@@ -433,7 +446,9 @@ class RunTab(ttk.Frame):
         self.progress["value"] = saved_count
         self.prog_label_var.set(f"{saved_count} / {total_days} days")
 
-        self.log(f"\nâœ“ Run complete. Results by level:")
+        for failure in builder.failures:
+            self.log(f"  ✗ {failure}")
+        self.log("\n✓ Run complete. Results by level:")
         for lvl, items in results.items():
             if isinstance(items, list):
                 self.log(f"  {lvl}: {len(items)} units")
@@ -442,7 +457,7 @@ class RunTab(ttk.Frame):
             self.output_dir_var.get().strip()
         ))
 
-    # â”€â”€ Log helper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Log helper ──────────────────────────────────────────────────────────────
 
     def log(self, msg: str):
         def _append():

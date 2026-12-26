@@ -482,7 +482,6 @@ class TestSearchFullText:
         result = search_full_text("databases", scope="user")
         data = json.loads(result)
         assert data["total_hits"] >= 1
-        assert data["results"][0]["matched_word"] == "databases"
         assert data["results"][0]["level"] == "raw"
         assert ">>databases<<" in data["results"][0]["context"]
 

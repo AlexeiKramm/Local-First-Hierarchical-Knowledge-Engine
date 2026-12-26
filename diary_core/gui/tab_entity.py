@@ -1,7 +1,7 @@
 """
 tab_entity.py
 =============
-Entity Profiles tab â€” delegates to entity_tracker.run_pass1 / run_pass2.
+Entity Profiles tab — delegates to entity_tracker.run_pass1 / run_pass2.
 
 Step 1: Scan existing day summaries to discover entities (people/themes).
 Step 2: For each discovered entity, build an enriched timeline and generate
@@ -48,7 +48,7 @@ class EntityTab(ttk.Frame):
                  wraplength=700, justify="left"
                  ).pack(anchor="w", padx=14, pady=(10, 4))
 
-        # â”€â”€ Directory settings â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Directory settings ─────────────────────────────────────────────────
         dirs_frame = ttk.LabelFrame(sf, text="Define Input Sources & Output Destinations", padding=10)
         dirs_frame.pack(fill="x", padx=14, pady=(0, 6))
 
@@ -58,15 +58,15 @@ class EntityTab(ttk.Frame):
                  ).grid(row=0, column=0, sticky="w")
         self.output_dir_var = tk.StringVar()
         ttk.Entry(dirs_frame, textvariable=self.output_dir_var, width=52).grid(row=0, column=1, padx=8, sticky="ew")
-        ttk.Button(dirs_frame, text="Browseâ€¦", command=lambda: self._browse_dir(self.output_dir_var)).grid(row=0, column=2)
+        ttk.Button(dirs_frame, text="Browse…", command=lambda: self._browse_dir(self.output_dir_var)).grid(row=0, column=2)
         tk.Label(dirs_frame,
-                 text="  â†³ The project root folder (contains data/, config/, logs/)",
+                 text="  ↳ The project root folder (contains data/, config/, logs/)",
                  bg=DARK["bg"], fg=DARK["fg2"], font=("Helvetica", 8, "italic")
                  ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 4))
 
 
 
-        # â”€â”€ Enrichment / chunk settings â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Enrichment / chunk settings ────────────────────────────────────────
         pass_frame = ttk.LabelFrame(sf, text="Configure Context Enrichment Settings", padding=10)
         pass_frame.pack(fill="x", padx=14, pady=(0, 6))
 
@@ -82,7 +82,7 @@ class EntityTab(ttk.Frame):
         self.context_window_var = tk.IntVar(value=32_768)
         ttk.Spinbox(pass_frame, from_=4096, to=1_048_576, increment=4096, width=10,
                     textvariable=self.context_window_var).grid(row=2, column=1, padx=8, sticky="w", pady=(6, 0))
-        tk.Label(pass_frame, text="tokens â€” controls auto-chunking",
+        tk.Label(pass_frame, text="tokens — controls auto-chunking",
                  bg=DARK["bg"], fg=DARK["fg2"], font=("Helvetica", 8, "italic")
                  ).grid(row=2, column=2, sticky="w", pady=(6, 0))
 
@@ -95,11 +95,11 @@ class EntityTab(ttk.Frame):
                  ).grid(row=3, column=2, sticky="w", pady=(6, 0))
 
         tk.Label(pass_frame,
-                 text="â“˜ Note: LLM configuration (API Key, Model, and Endpoint) is actively inherited from the 'Run' tab.",
+                 text="ⓘ Note: LLM configuration (API Key, Model, and Endpoint) is actively inherited from the 'Run' tab.",
                  bg=DARK["bg"], fg=DARK["fg2"], font=("Helvetica", 8, "italic")
                  ).grid(row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
-        # â”€â”€ Controls â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Controls ───────────────────────────────────────────────────────────
         ctrl = ttk.Frame(sf)
         ctrl.pack(fill="x", padx=14, pady=6)
 
@@ -109,17 +109,17 @@ class EntityTab(ttk.Frame):
         self.pass2_btn = ttk.Button(ctrl, text="Step 2: Generate Contextual Profiles", command=self._run_pass2)
         self.pass2_btn.pack(side="left", padx=(0, 8))
 
-        self.stop_btn = ttk.Button(ctrl, text="â¹ Stop Generation", command=self._stop, state="disabled")
+        self.stop_btn = ttk.Button(ctrl, text="⏹ Stop Generation", command=self._stop, state="disabled")
         self.stop_btn.pack(side="left")
 
-        # â”€â”€ Discovered entities display â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Discovered entities display ────────────────────────────────────────
         ent_frame = ttk.LabelFrame(sf, text="Entity Discovery Index", padding=8)
         ent_frame.pack(fill="x", padx=14, pady=(0, 6))
 
         ent_top = ttk.Frame(ent_frame)
         ent_top.pack(fill="x", pady=(0, 4))
         tk.Label(ent_top, text="Select entities to generate profiles for (click to toggle):", bg=DARK["bg"], fg=DARK["fg"]).pack(side="left")
-        ttk.Button(ent_top, text="Load existing indexâ€¦", command=self._load_existing_index).pack(side="right")
+        ttk.Button(ent_top, text="Load existing index…", command=self._load_existing_index).pack(side="right")
 
         list_frame = ttk.Frame(ent_frame)
         list_frame.pack(fill="x")
@@ -140,7 +140,7 @@ class EntityTab(ttk.Frame):
         ttk.Button(ent_bot, text="Select All", command=self._select_all_entities).pack(side="left", padx=(0, 4))
         ttk.Button(ent_bot, text="Select None", command=self._select_no_entities).pack(side="left")
 
-        # â”€â”€ Log â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # ── Log ────────────────────────────────────────────────────────────────
         log_frame = ttk.LabelFrame(sf, text="Log", padding=8)
         log_frame.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self.log_text = scrolledtext.ScrolledText(
@@ -150,7 +150,7 @@ class EntityTab(ttk.Frame):
         )
         self.log_text.pack(fill="both", expand=True)
 
-    # â”€â”€ Helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Helpers ────────────────────────────────────────────────────────────────
 
     def _browse_dir(self, var: tk.StringVar):
         d = filedialog.askdirectory()
@@ -167,7 +167,7 @@ class EntityTab(ttk.Frame):
 
     def _stop(self):
         self._stop_event.set()
-        self._log("â¹ Stop requested.")
+        self._log("⏹ Stop requested.")
 
     def _set_buttons(self, running: bool):
         state_main = "disabled" if running else "normal"
@@ -175,7 +175,7 @@ class EntityTab(ttk.Frame):
         self.pass2_btn.config(state=state_main)
         self.stop_btn.config(state="normal" if running else "disabled")
 
-    # â”€â”€ Step 1: Entity Discovery â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Step 1: Entity Discovery ───────────────────────────────────────────────
 
     def _run_pass1(self):
         output_dir = self.output_dir_var.get().strip()
@@ -196,13 +196,13 @@ class EntityTab(ttk.Frame):
         from mcp_server.db import get_db_connection, list_summaries
         output_dir = self.output_dir_var.get().strip()
 
-        self._log("â•â•â• STEP 1 â€” Entity Discovery â•â•â•")
+        self._log("═══ STEP 1 — Entity Discovery ═══")
 
         db_path = Path(output_dir) / "diary.db"
         try:
             conn = get_db_connection(str(db_path))
         except Exception:
-            self._log(f"âœ— Could not connect to database at: {db_path}")
+            self._log(f"✗ Could not connect to database at: {db_path}")
             self._log("  Make sure the Diary Analyzer Output Folder contains data/diary.db.")
             self.after(0, lambda: self._set_buttons(False))
             return
@@ -212,14 +212,14 @@ class EntityTab(ttk.Frame):
             self._log(f"  Found {len(day_summaries)} day summaries in database.")
 
             index_path = run_pass1(db_conn=conn, output_dir=output_dir, log=self._log)
-            self._log(f"\nâœ“ Entity index written â†’ {index_path}")
+            self._log(f"\n✓ Entity index written → {index_path}")
             import json
             with open(index_path, "r", encoding="utf-8") as f:
                 index = json.load(f)
             self.after(0, lambda idx=index: self._populate_entity_list(idx))
         except Exception:
             import traceback
-            self._log(f"\nâœ— Error:\n{traceback.format_exc()}")
+            self._log(f"\n✗ Error:\n{traceback.format_exc()}")
         finally:
             conn.close()
             self.after(0, lambda: self._set_buttons(False))
@@ -229,7 +229,7 @@ class EntityTab(ttk.Frame):
         Populate the entity listbox from alias_map values ONLY.
 
         Shows one row per unique canonical ID (value in alias_map), sorted by
-        number of aliases descending. The entities list is ignored â€” alias_map
+        number of aliases descending. The entities list is ignored — alias_map
         is the ground truth after manual merging.
 
         _current_entities stores {"id": canonical_id, "n_aliases": N} dicts so
@@ -240,10 +240,10 @@ class EntityTab(ttk.Frame):
         alias_map: dict[str, str] = index.get("alias_map", {})
 
         if not alias_map:
-            self._log("  âš  alias_map is empty â€” run Pass 1 first.")
+            self._log("  ⚠ alias_map is empty — run Pass 1 first.")
             return
 
-        # Build reverse map: canonical_id â†’ list of all aliases pointing to it
+        # Build reverse map: canonical_id → list of all aliases pointing to it
         reverse_alias: dict[str, list[str]] = defaultdict(list)
         for alias, cid in alias_map.items():
             reverse_alias[cid].append(alias)
@@ -262,10 +262,10 @@ class EntityTab(ttk.Frame):
         for r in rows:
             cid    = r["id"]
             n_al   = r["n_aliases"]
-            # Show up to 4 aliases inline, then "â€¦+N more"
+            # Show up to 4 aliases inline, then "…+N more"
             shown  = r["aliases"][:4]
             extra  = n_al - len(shown)
-            alias_preview = ", ".join(shown) + (f"  â€¦+{extra} more" if extra else "")
+            alias_preview = ", ".join(shown) + (f"  …+{extra} more" if extra else "")
             self.entity_list.insert(
                 "end",
                 f"  {cid:<32}  [{n_al} alias(es): {alias_preview}]",
@@ -300,11 +300,11 @@ class EntityTab(ttk.Frame):
             with open(index_path, "r", encoding="utf-8") as f:
                 index = json.load(f)
             self._populate_entity_list(index)
-            self._log(f"Loaded index â†’ {len(self._current_entities)} unique canonical entities.")
+            self._log(f"Loaded index → {len(self._current_entities)} unique canonical entities.")
         except Exception as e:
             messagebox.showerror("Error", f"Failed to load index:\n{e}")
 
-    # â”€â”€ Step 2: Profile Generation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    # ── Step 2: Profile Generation ─────────────────────────────────────────────
 
     def _run_pass2(self):
         output_dir = self.output_dir_var.get().strip()
@@ -337,14 +337,14 @@ class EntityTab(ttk.Frame):
         api_base      = run_tab.api_base_var.get().strip()
         model         = run_tab.model_var.get().strip()
 
-        self._log("â•â•â• STEP 2 â€” Contextual Profile Generation â•â•â•")
+        self._log("═══ STEP 2 — Contextual Profile Generation ═══")
         self._log(f"  Context window: {ctx_window:,} tokens | Chunk overlap: {chunk_overlap} entries")
 
         db_path = Path(output_dir) / "data" / "diary.db"
         try:
             conn = get_db_connection(str(db_path))
         except Exception:
-            self._log(f"âœ— Could not connect to database at: {db_path}")
+            self._log(f"✗ Could not connect to database at: {db_path}")
             self._log("  Make sure the project root contains data/diary.db.")
             self.after(0, lambda: self._set_buttons(False))
             return
@@ -364,10 +364,10 @@ class EntityTab(ttk.Frame):
                 chunk_overlap         = chunk_overlap,
                 target_ids            = target_ids,
             )
-            self._log("\nâœ“ Step 2 complete.")
+            self._log("\n✓ Step 2 complete.")
         except Exception:
             import traceback
-            self._log(f"\nâœ— Error:\n{traceback.format_exc()}")
+            self._log(f"\n✗ Error:\n{traceback.format_exc()}")
         finally:
             conn.close()
             self.after(0, lambda: self._set_buttons(False))

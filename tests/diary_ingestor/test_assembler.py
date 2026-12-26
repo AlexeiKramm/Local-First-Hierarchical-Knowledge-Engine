@@ -154,8 +154,10 @@ def test_regenerate_merged(mock_db_path, tmp_path):
 
 def test_assemble_error_handling(tmp_path):
     """Error Case: Verifies that database operations propagate DatabaseError on failures."""
-    # Target a path with invalid characters that will fail folder creation on Windows
-    invalid_db_path = tmp_path / "invalid_dir_???" / "diary.db"
+    # A file where a folder is needed fails on every system. The former "???" name is only
+    # invalid on Windows.
+    (tmp_path / "not_a_folder").write_text("")
+    invalid_db_path = tmp_path / "not_a_folder" / "diary.db"
     
     assembler = Assembler(invalid_db_path)
     staged = [{"date": "2026-06-15", "text": "Will fail"}]
@@ -165,3 +167,55 @@ def test_assemble_error_handling(tmp_path):
         
     with pytest.raises(DatabaseError):
         assembler.regenerate_merged(tmp_path / "test.json")
+
+
+def _entry(**changes) -> dict:
+    """Build a staged entry."""
+    return {"date": "2026-06-15", "time": "09:00:00", "source": "owui", "source_file": "a.json",
+            "role": "user", "text": "Text.", **changes}
+
+
+def _texts(db_path: Path) -> list[str]:
+    conn = get_db_connection(db_path)
+    try:
+        return [row[0] for row in conn.execute("SELECT text FROM raw_entry ORDER BY date, time")]
+    finally:
+        conn.close()
+
+
+def test_same_message_from_overlapping_exports_is_stored_once(mock_db_path):
+    result = Assembler(mock_db_path).assemble([_entry(), _entry(source_file="b.json")])
+    assert (result["appended"], result["skipped_duplicates"]) == (1, 1)
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_message_extracted_differently_is_not_stored_twice(mock_db_path, role):
+    reply = _entry(source="gemini", role=role, text="Rest well. Take a walk tomorrow. Products: X")
+    Assembler(mock_db_path).assemble([reply])
+    result = Assembler(mock_db_path).assemble([{**reply, "text": "Rest well.  Take a walk tomorrow."}])
+    assert result["changed_dates"] == []
+
+
+def test_different_messages_in_the_same_second_are_both_kept(mock_db_path):
+    first = _entry(source="gemini", role="assistant", text="Bake the bread for forty minutes.")
+    second = {**first, "text": "Your train leaves from platform nine."}
+    Assembler(mock_db_path).assemble([first])
+    Assembler(mock_db_path).assemble([first, second])
+    assert len(_texts(mock_db_path)) == 2
+
+
+def test_edited_diary_entry_replaces_only_its_old_version(mock_db_path):
+    first = _entry(source="old_diary", source_file="d.txt", text="15.6.2026\nRan.\nCooked.")
+    other = _entry(source="old_diary", source_file="d.txt", text="15.6.2026 evening\nRead a book.")
+    Assembler(mock_db_path).assemble([first, other])
+    edited = {**first, "text": "15.6.2026\nRan.\nCooked soup."}
+    result = Assembler(mock_db_path).assemble([edited, other])
+    assert result["replaced"] == 1
+    assert sorted(_texts(mock_db_path)) == sorted([edited["text"], other["text"]])
+
+
+def test_changed_dates_and_blank_entries(mock_db_path):
+    staged = [_entry(), _entry(date="2026-06-16"), _entry(date="2026-06-17", text="  ")]
+    assert Assembler(mock_db_path).assemble(staged)["changed_dates"] == ["2026-06-15", "2026-06-16"]
+    late = _entry(time="23:00:00", text="Late.")
+    assert Assembler(mock_db_path).assemble(staged + [late])["changed_dates"] == ["2026-06-15"]

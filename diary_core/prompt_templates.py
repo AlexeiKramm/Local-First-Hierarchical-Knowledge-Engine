@@ -1,540 +1,373 @@
 """
 prompt_templates.py
 ===================
-Prompt templates for the hierarchical diary summarization system.
+Every prompt used by the hierarchical summariser (day -> week -> month -> year).
 
-ARCHITECTURE NOTE:
-  Every summary has two distinct sections, optimized for different consumers:
+HOW A PROMPT IS LAID OUT
+  1. Task, rules and output format. These never change between two calls at the
+     same level, so they come first: llama.cpp keeps the processed prefix and only
+     has to read the new part of the next prompt.
+  2. Background from earlier periods (historical mode only).
+  3. The material to summarise.
+  4. A two-line reminder. Small models follow the last thing they read, and the
+     material can be long enough to push the format out of focus.
 
-  1. MACHINE-READABLE INDEX  (fields: OVERALL_VIBE,
-     TIME_OF_DAY_TEXTURE, KEY_EVENTS, SCALAR_METRICS,
-     PEAK_MOMENT, NARRATIVE_THREADS, SIGNIFICANT_DELTA, PHYSIOLOGICAL_FLAGS,
-     RELATIONAL_MAP, AVOIDANCE_SIGNALS, GROWTH_MARKERS, COPING_MECHANISMS,
-     VALUES_IN_TENSION, SELF_PERCEPTION_SNAPSHOT, CONTEXT_BRIDGE)
-     → Used by the agent during Phase 1-2 navigation. Must be dense, specific,
-       low-ambiguity, and source-linked. The agent will read ONLY these fields
-       during traversal. Prefer exact terms over nuanced prose here.
+WHAT THE OUTPUT IS FOR
+  * Index fields (OVERALL_VIBE ... CONTEXT_BRIDGE) are read by a search agent that
+    decides which period to open next. They must be specific and dated.
+  * Narrative fields (SUMMARY, EMOTIONAL_TONE, QUESTIONS_RAISED) are read by people
+    and by the agent when it writes an answer.
 
-  2. HUMAN-READABLE NARRATIVE  (fields: SUMMARY, EMOTIONAL_TONE, QUESTIONS_RAISED,
-     ENTITIES)
-     → Rich prose for human reading and Phase 3 agentic synthesis.
+TEMPORAL RULES
+  Day and week summaries record only what was known at the time.
+  Month and year summaries look back and may say how things turned out.
 
-TEMPORAL RULES:
-  Day + Week summaries:  forward-only (Mode B). No future context. Must reflect
-                         only what the author knew at the time.
-  Month + Year summaries: retrospective synthesis. May reference how threads resolved.
+PLACEHOLDERS
+    {date}              the period being summarised
+    {entries}           raw entries (day) or child summaries (week, month, year)
+    {history}           earlier periods, historical templates only
+    {n}                 how many earlier periods are actually included
+    {grandchild_items}  optional extra detail from two levels down, or empty
 
-Template placeholders:
-    {date}     — the period date/label
-    {entries}  — full text / child summaries for this period
-    {history}  — previous N period summaries (Mode B context)
-    {n}        — number of history periods provided
+The section labels are a contract with ``llm_client`` and with the MCP server.
+Renaming one means changing both.
 """
 
+from __future__ import annotations
+
+SYSTEM_PROMPT = (
+    "You are a careful archivist who summarises a private diary. "
+    "You report only what the text says and you follow the requested output format exactly."
+)
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  SHARED FIELD DEFINITIONS
-#  These instruction blocks are embedded into every prompt to ensure
-#  consistent field output across all levels and modes.
+#  Rules shared by all levels
 # ─────────────────────────────────────────────────────────────────────────────
 
-_MACHINE_INDEX_INSTRUCTIONS = """\
-=== MACHINE-READABLE INDEX (agent navigation — be dense, specific, source-linked) ===
+_RULES = """\
+RULES
+1. Use only the material given below. Do not invent events, names, dates, causes, feelings or
+   numbers. A short, true answer is better than a full-looking one.
+2. If the material does not say, write "none" for a list or text field and "unknown" for a rating
+   or date. Do not guess to fill a field.
+3. Keep uncertainty. If the author was unsure, planning or worrying, say so ("planned to call",
+   "worried that"). Do not turn a plan, fear or guess into something that happened.
+4. Copy dates, names and numbers exactly. Write every date as YYYY-MM-DD.
+5. Name people the way the material names them. Do not merge two people or guess a surname.
+6. Do not diagnose. Describe what the author wrote, not a condition they might have."""
 
-OVERALL_VIBE: (single keyword — the dominant emotional register of this period.
-  Choose EXACTLY ONE: THRIVING | POSITIVE | NEUTRAL | MIXED | NEGATIVE | CRISIS
-  THRIVING = exceptionally good, energised, flourishing
-  POSITIVE = generally good mood, things going well
-  NEUTRAL  = flat, uneventful, neither good nor bad
-  MIXED    = significant ups AND downs in the same period
-  NEGATIVE = predominantly low, sad, stressed, or drained
-  CRISIS   = acute distress, breakdown, emergency, or severe instability)
+_DAY_SOURCE_RULES = """\
+7. Each message is labelled [time - user] or [time - assistant].
+   "user" is the author of the diary. Only these messages are evidence of what happened, what the
+   author did, felt or thought.
+   "assistant" is an AI chatbot replying to the author. Its advice, praise, theories and examples
+   are not facts about the author. Use them only to understand what a user message refers to.
+   Never list a chatbot suggestion as an event, an insight or a habit of the author.
+8. If a user message quotes or pastes other text (an article, a prompt, someone's message), do not
+   treat that text as the author's own experience."""
 
-TIME_OF_DAY_TEXTURE: (single keyword — when did most of the significant activity / writing occur?
-  MORNING_HEAVY | EVENING_HEAVY | BALANCED | ALL_DAY
-  If unclear from entries, write: BALANCED)
+_ROLLUP_SOURCE_RULES = """\
+7. The material is a set of {child}-level summaries, not the diary itself. You cannot check them, so
+   do not add detail they lack or make a claim stronger than they do.
+8. If two summaries disagree, prefer the more specific one, or state both.
+9. Give each event the exact day it happened, taken from the summaries. Never use the first day of a
+   week or month as a stand-in."""
 
+_FORWARD_ONLY = (
+    "Write from inside the period: record what was known and felt then, with no hindsight."
+)
+_RETROSPECTIVE = (
+    "Look back over the whole period: say how threads developed and which patterns repeated. "
+    "Call something a pattern only if at least two summaries show it, and give the dates."
+)
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Output format
+# ─────────────────────────────────────────────────────────────────────────────
+
+_FORMAT_INTRO = """\
+OUTPUT FORMAT
+Plain text, no Markdown (no ** or #). Write every section below once, in this order, starting each
+with its label in capitals and a colon. Text in <angle brackets> tells you what to write: replace it
+and do not copy it. Where options are separated by |, choose exactly one."""
+
+_VIBE = """\
+OVERALL_VIBE: <THRIVING | POSITIVE | NEUTRAL | MIXED | NEGATIVE | CRISIS>
+  (THRIVING: exceptionally good. POSITIVE: mostly good. NEUTRAL: flat or uneventful. MIXED: clear
+  ups and clear downs. NEGATIVE: mostly low or stressed. CRISIS: acute distress or an emergency
+  that the author describes, not merely a bad period.)"""
+
+_TIME_OF_DAY = """\
+TIME_OF_DAY_TEXTURE: <MORNING_HEAVY | EVENING_HEAVY | BALANCED | ALL_DAY>
+  (when most of the activity or writing took place; BALANCED if unclear)"""
+
+_INDEX_FIELDS = """\
 KEY_EVENTS:
-- [YYYY-MM-DD]: (one concrete, factual sentence of what actually happened, no vague language.
-  Name all people involved. Mark significance as: low / medium / high.
-  The agent uses source_date to navigate directly to raw entries.)
-(Repeat for EVERY significant event. Low-significance events still get logged if they
- were explicitly recorded.)
+- [YYYY-MM-DD]: <one factual sentence: who did what> (<low | medium | high> significance)
+  ({event_scope} One line per event. Write "none" if nothing happened.)
 
-PEAK_MOMENT: (single sentence — the one most significant moment of this period and its date.
-  Format: "YYYY-MM-DD — [what happened]". This is the agent's highest-confidence anchor
-  when it needs to read just one raw entry from this period.)
+PEAK_MOMENT: <YYYY-MM-DD> — <the single most significant moment, in one sentence>
 
 SCALAR_METRICS:
-  ENERGY_LEVEL: (1-5, where 1=exhausted/depleted, 5=vibrant/high-energy)
-  SOCIAL_CONNECTEDNESS: (1-5, where 1=isolated/withdrawn, 5=deeply connected)
-  FORWARD_MOMENTUM: (1-5, where 1=stuck/paralyzed, 5=clear direction/progress)
-  EMOTIONAL_VALENCE: (1-5, where 1=very negative/distressed, 5=very positive/content)
-  SCALAR_NOTES: (1-2 sentences explaining any notable metric. Flag inflection points.)
+  ENERGY_LEVEL: <1-5 or unknown> (1 exhausted, 3 ordinary, 5 vibrant)
+  SOCIAL_CONNECTEDNESS: <1-5 or unknown> (1 isolated, 3 ordinary contact, 5 deeply connected)
+  FORWARD_MOMENTUM: <1-5 or unknown> (1 stuck, 3 steady, 5 clear progress)
+  EMOTIONAL_VALENCE: <1-5 or unknown> (1 very distressed, 3 neutral, 5 very content)
+  SCALAR_NOTES: <one sentence naming the evidence for the most notable rating>
 
 NARRATIVE_THREADS:
-- thread_[descriptive_slug]: status: new | ongoing | escalating | resolving | resolved | dormant
-  description: (one sentence: what is this arc about?)
-  first_seen: YYYY-MM-DD (date this thread first appeared in the diary)
-  last_active: YYYY-MM-DD (most recent date this thread was active)
-(Track ALL active threads, not just new ones. Use "dormant" if a thread was active
- before this period but not mentioned here. This enables the agent to track slow arcs.
- Use consistent thread slugs across summaries so the agent can join them over time.)
+- thread_<short_slug>: status: <new | ongoing | escalating | resolving | resolved | dormant>
+  description: <one sentence: what this storyline is about>
+  first_seen: <YYYY-MM-DD, the earliest date in the material or background, or unknown>
+  last_active: <YYYY-MM-DD>
+  (Storylines worth following over time, at most {max_threads}. Reuse a slug from the background if
+  it is the same storyline.)
 
-SIGNIFICANT_DELTA: (compared to the PREVIOUS period at this same level)
-  mood_shift: (one sentence — did emotional tone improve, worsen, or hold steady?)
-  energy_shift: (one sentence — how did energy change?)
-  new_threads: (comma-separated new thread slugs that appeared for the first time, or: none)
-  resolved_threads: (comma-separated thread slugs that closed this period, or: none)
-  new_entities: (names/roles of people/places that appear for the first time, or: none)
-  notable_change: (one sentence — the most important thing that changed vs. last period)
-(If this is the FIRST summary in the dataset, write FIRST_ENTRY for all fields.)
-
-PHYSIOLOGICAL_FLAGS:
-  SLEEP: normal | disrupted | poor | good | not_mentioned
-  ILLNESS: (describe any illness, injury, or physical symptom; "none" if absent)
-  ENERGY_PATTERN: (brief note on how physical energy moved through the period)
-  SOMATIC_NOTES: (any body sensations, chronic symptoms, physical complaints mentioned; "none" if absent)
-  SUBSTANCES: (any mention of alcohol, caffeine, medication, drugs — factual, no judgment; "none" if absent)
-
-RELATIONAL_MAP:
-- [name or role]: valence: warm | neutral | tense | absent | conflicted | missing_them
-  interaction_type: (e.g., "in-person conversation", "phone call", "argument", "mentioned only")
-  emotional_weight: low | medium | high
-  notable: (one sentence on anything significant; "none" if routine)
-(Include ALL people mentioned, not just significant ones. Absence of a person previously
- important should also be logged with valence: absent. This gives the agent a complete
- relational picture even when a key person disappears from the entries.)
-
-ENTITY_MENTIONS:
-- name_as_written: (name or role exactly as it appears in the entries, e.g. "Anna", "my supervisor")
-  normalized_name: (best-guess canonical snake_case ID, e.g. "anna_korhonen", "dr_maria")
-  valence: warm | neutral | tense | conflicted | absent
-  interaction_summary: (1-2 detailed sentences: what happened between the author and this person?
-    How did the author feel? Be specific — name the context, mood, and any outcome.)
-  source_date: YYYY-MM-DD
-(List ALL people mentioned. If no people appear, write: none)
-
-AVOIDANCE_SIGNALS:
-- (Note topics or people conspicuously NOT written about, given prior context.
-  Format: "No mention of [X] despite [reason it would be expected]."
-  If nothing notable absent, write: none)
-
-GROWTH_MARKERS:
-- (Moments of insight, stated realizations, or first-time behavior changes.
-  Format: "YYYY-MM-DD — [what insight or growth occurred]"
-  If none present, write: none)
-
-COPING_MECHANISMS:
-  OBSERVED: (comma-separated list of what the author actually did when stressed or challenged,
-    e.g., exercise, journaling, social_withdrawal, reached_out_to_friend,
-    alcohol, creative_work, distraction, avoidance. "none" if absent.)
-  PATTERN_NOTES: (one sentence on the dominant coping pattern, if any)
-
-VALUES_IN_TENSION:
-- (Describe any situation where the author seemed caught between two things they care about.
-  Format: "Wants [X] but also [Y] — visible in [brief example from the entries]."
-  If none present, write: none)
-
-SELF_PERCEPTION_SNAPSHOT:
-  AGENCY: high | medium | low  (how much control did the author feel over their life?)
-  SELF_CRITICISM: elevated | moderate | low | not_present
-  IDENTITY_NOTES: (one sentence — any questioning of role, self-concept, or purpose; "none" if absent)
-  NOTABLE_SELF_TALK: (direct or paraphrased self-referential language from the entries;
-    quote sparingly and briefly. "none" if absent.)
-
-CONTEXT_BRIDGE:
-  CARRYING_FROM_PREVIOUS: (what unresolved threads, moods, or situations were inherited
-    from the prior period? Be specific. "none" if first entry.)
-  OPEN_QUESTIONS_ENTERING: (comma-separated list of unresolved questions or tensions at the
-    START of this period, or: none)
-  SETS_UP_FOR_NEXT: (one sentence — what is left unresolved or building as this period ends?
-    What should the next summary watch for?)
-"""
-
-_MACRO_INDEX_INSTRUCTIONS = """\
-=== MACRO MACHINE-READABLE INDEX (agent navigation — be dense, specific, source-linked) ===
-
-OVERALL_VIBE: (single keyword — the dominant emotional register of this period.
-  Choose EXACTLY ONE: THRIVING | POSITIVE | NEUTRAL | MIXED | NEGATIVE | CRISIS
-  THRIVING = exceptionally good, energised, flourishing
-  POSITIVE = generally good mood, things going well
-  NEUTRAL  = flat, uneventful, neither good nor bad
-  MIXED    = significant ups AND downs in the same period
-  NEGATIVE = predominantly low, sad, stressed, or drained
-  CRISIS   = acute distress, breakdown, emergency, or severe instability)
-
-KEY_EVENTS:
-- [YYYY-MM-DD]: (one concrete, factual sentence of what actually happened, no vague language.
-  Name all people involved. Mark significance as: low / medium / high.
-  The agent uses source_date to navigate directly to raw entries.)
-(Repeat for EVERY significant event. Low-significance events still get logged if they
- were explicitly recorded.)
-
-PEAK_MOMENT: (single sentence — the one most significant moment of this period and its date.
-  Format: "YYYY-MM-DD — [what happened]". This is the agent's highest-confidence anchor
-  when it needs to read just one raw entry from this period.)
-
-SCALAR_METRICS:
-  ENERGY_LEVEL: (1-5, where 1=exhausted/depleted, 5=vibrant/high-energy)
-  SOCIAL_CONNECTEDNESS: (1-5, where 1=isolated/withdrawn, 5=deeply connected)
-  FORWARD_MOMENTUM: (1-5, where 1=stuck/paralyzed, 5=clear direction/progress)
-  EMOTIONAL_VALENCE: (1-5, where 1=very negative/distressed, 5=very positive/content)
-  SCALAR_NOTES: (1-2 sentences explaining any notable metric. Flag inflection points.)
-
-NARRATIVE_THREADS:
-- thread_[descriptive_slug]: status: new | ongoing | escalating | resolving | resolved | dormant
-  description: (one sentence: what is this arc about?)
-  first_seen: YYYY-MM-DD (date this thread first appeared in the diary)
-  last_active: YYYY-MM-DD (most recent date this thread was active)
-(Track ALL active threads, not just new ones. Use "dormant" if a thread was active
- before this period but not mentioned here. This enables the agent to track slow arcs.
- Use consistent thread slugs across summaries so the agent can join them over time.)
-
-SIGNIFICANT_DELTA: (compared to the PREVIOUS period at this same level)
-  mood_shift: (one sentence — did emotional tone improve, worsen, or hold steady?)
-  energy_shift: (one sentence — how did energy change?)
-  new_threads: (comma-separated new thread slugs that appeared for the first time, or: none)
-  resolved_threads: (comma-separated thread slugs that closed this period, or: none)
-  new_entities: (names/roles of people/places that appear for the first time, or: none)
-  notable_change: (one sentence — the most important thing that changed vs. last period)
-(If this is the FIRST summary in the dataset, write FIRST_ENTRY for all fields.)
+SIGNIFICANT_DELTA:
+  mood_shift: <one sentence compared with the previous {level}>
+  energy_shift: <one sentence>
+  new_threads: <slugs, comma-separated, or none>
+  resolved_threads: <slugs, comma-separated, or none>
+  new_entities: <people or places not in the background, or none>
+  notable_change: <one sentence>
+  (Compare only with the background given below. If there is none, write FIRST_ENTRY on each line.)
 
 PHYSIOLOGICAL_FLAGS:
-  SLEEP: normal | disrupted | poor | good | not_mentioned
-  ILLNESS: (describe any illness, injury, or physical symptom; "none" if absent)
-  ENERGY_PATTERN: (brief note on how physical energy moved through the period)
-  SOMATIC_NOTES: (any body sensations, chronic symptoms, physical complaints mentioned; "none" if absent)
-  SUBSTANCES: (any mention of alcohol, caffeine, medication, drugs — factual, no judgment; "none" if absent)
+  SLEEP: <normal | disrupted | poor | good | not_mentioned>
+  ILLNESS: <illness, injury or symptom, or none>
+  ENERGY_PATTERN: <how physical energy moved, or none>
+  SOMATIC_NOTES: <body sensations mentioned, or none>
+  SUBSTANCES: <alcohol, caffeine, medication or drugs mentioned, or none>
 
 RELATIONAL_MAP:
-- [name or role]: valence: warm | neutral | tense | absent | conflicted | missing_them
-  interaction_type: (e.g., "in-person conversation", "phone call", "argument", "mentioned only")
-  emotional_weight: low | medium | high
-  notable: (one sentence on anything significant; "none" if routine)
-(Include ALL people mentioned, not just significant ones. Absence of a person previously
- important should also be logged with valence: absent. This gives the agent a complete
- relational picture even when a key person disappears from the entries.)
+- <name or role>: valence: <warm | neutral | tense | absent | conflicted | missing_them>
+  interaction_type: <in person | call | messages | argument | mentioned only>
+  emotional_weight: <low | medium | high>
+  notable: <one sentence, or none>
+  (One item per person {people_scope}. The author and the chatbot are not people here.)
 
 ENTITY_MENTIONS:
-- name_as_written: (name or role exactly as it appears in the entries, e.g. "Anna", "my supervisor")
-  normalized_name: (best-guess canonical snake_case ID, e.g. "anna_korhonen", "dr_maria")
-  valence: warm | neutral | tense | conflicted | absent
-  interaction_summary: (1-2 detailed sentences: what happened between the author and this person?
-    How did the author feel? Be specific — name the context, mood, and any outcome.)
-  source_date: YYYY-MM-DD
-(List ALL people mentioned. If no people appear, write: none)
+- name_as_written: <the name or role exactly as written>
+  normalized_name: <the same name in lower case with underscores, nothing added>
+  valence: <warm | neutral | tense | conflicted | absent>
+  interaction_summary: <one or two sentences: what happened, how the author felt, the outcome>
+  source_date: <YYYY-MM-DD>
+  (The same people as in RELATIONAL_MAP, or "none".)
 
 AVOIDANCE_SIGNALS:
-- (Note topics or people conspicuously NOT written about, given prior context.
-  Format: "No mention of [X] despite [reason it would be expected]."
-  If nothing notable absent, write: none)
+- No mention of <topic or person> despite <why the background makes it expected>
+  (Needs evidence in the background. Otherwise write "none".)
 
 GROWTH_MARKERS:
-- (Moments of insight, stated realizations, or first-time behavior changes.
-  Format: "YYYY-MM-DD — [what insight or growth occurred]"
-  If none present, write: none)
+- <YYYY-MM-DD> — <an insight the author stated or something they did for the first time, or none>
 
 COPING_MECHANISMS:
-  OBSERVED: (comma-separated list of what the author actually did when stressed or challenged,
-    e.g., exercise, journaling, social_withdrawal, reached_out_to_friend,
-    alcohol, creative_work, distraction, avoidance. "none" if absent.)
-  PATTERN_NOTES: (one sentence on the dominant coping pattern, if any)
+  OBSERVED: <what the author actually did when under strain, comma-separated, or none>
+  PATTERN_NOTES: <one sentence, or none>
 
 VALUES_IN_TENSION:
-- (Describe any situation where the author seemed caught between two things they care about.
-  Format: "Wants [X] but also [Y] — visible in [brief example from the entries]."
-  If none present, write: none)
+- Wants <X> but also <Y> — visible in <brief example>
+  (Write "none" if the material shows no such conflict.)
 
 SELF_PERCEPTION_SNAPSHOT:
-  AGENCY: high | medium | low  (how much control did the author feel over their life?)
-  SELF_CRITICISM: elevated | moderate | low | not_present
-  IDENTITY_NOTES: (one sentence — any questioning of role, self-concept, or purpose; "none" if absent)
-  NOTABLE_SELF_TALK: (direct or paraphrased self-referential language from the entries;
-    quote sparingly and briefly. "none" if absent.)
+  AGENCY: <high | medium | low | unknown>
+  SELF_CRITICISM: <elevated | moderate | low | not_present>
+  IDENTITY_NOTES: <one sentence, or none>
+  NOTABLE_SELF_TALK: <a short exact quote about themselves, or none>
 
 CONTEXT_BRIDGE:
-  CARRYING_FROM_PREVIOUS: (what unresolved threads, moods, or situations were inherited
-    from the prior period? Be specific. "none" if first entry.)
-  OPEN_QUESTIONS_ENTERING: (comma-separated list of unresolved questions or tensions at the
-    START of this period, or: none)
-  SETS_UP_FOR_NEXT: (one sentence — what is left unresolved or building as this period ends?
-    What should the next summary watch for?)
-"""
+  CARRYING_FROM_PREVIOUS: <unresolved matters inherited from the background, or none>
+  OPEN_QUESTIONS_ENTERING: <questions open at the start, or none>
+  SETS_UP_FOR_NEXT: <one sentence: what is unresolved at the end>"""
 
+_NARRATIVE_FIELDS = """\
+SUMMARY: <{sentences} sentences of plain prose, fewer if little happened. Say what happened and how
+  it felt, in order, with names and dates. Lead with what mattered most to the author. Do not list
+  what was not mentioned.>
 
-_HUMAN_NARRATIVE_INSTRUCTIONS = """\
-=== HUMAN-READABLE NARRATIVE (rich prose — for human reading and broad agentic synthesis) ===
-
-SUMMARY: (Multi-paragraph, highly concrete narrative. Use specific names and factual events —
-  never "a friend" when you know the name, never "a bad day" when you can say what happened.
-  Capture the emotional arc and narrative shape of this period. A reader who hasn't seen the
-  raw entries should finish this section with a genuine sense of what it was like to live
-  through this period. Aim for depth over breadth.)
-
-EMOTIONAL_TONE: (A descriptive phrase capturing the emotional texture and trajectory of this
-  period. Not just a single word — describe the movement: e.g., "Started the week in quiet
-  anxiety, broke open midweek into something rawer, ended with a fragile sense of resolution.")
+EMOTIONAL_TONE: <one phrase describing how the mood moved>
 
 QUESTIONS_RAISED:
-- (Unresolved threads, lingering tensions, or open questions worth tracking in future entries.
-  These should feel like things a good therapist would circle back to. Be specific.)
-"""
+- <an open question the author has, one per line, or none>"""
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Level-specific wording
+# ─────────────────────────────────────────────────────────────────────────────
+
+_LEVELS: dict[str, dict[str, str]] = {
+    "day": {
+        "child": "",
+        "stance": _FORWARD_ONLY,
+        "heading": "DIARY MESSAGES FOR {date}",
+        "event_scope": "Include small events the author recorded.",
+        "people_scope": "the author mentions",
+        "max_threads": "8",
+        "sentences": "6-10",
+        "history": "BACKGROUND: the author's messages from the previous {n} recorded day(s)",
+    },
+    "week": {
+        "child": "day",
+        "stance": _FORWARD_ONLY,
+        "heading": "DAY-LEVEL SUMMARIES FOR THE WEEK STARTING {date}",
+        "event_scope": "Keep every high and medium event of each day.",
+        "people_scope": "who appears in the summaries",
+        "max_threads": "10",
+        "sentences": "8-12",
+        "history": "BACKGROUND: the previous {n} week(s), in brief",
+    },
+    "month": {
+        "child": "week",
+        "stance": _RETROSPECTIVE,
+        "heading": "WEEK-LEVEL SUMMARIES FOR {date}",
+        "event_scope": "Choose the 10-20 events that mattered most.",
+        "people_scope": "who mattered this month",
+        "max_threads": "12",
+        "sentences": "10-15",
+        "history": "BACKGROUND: the previous {n} month(s), in brief",
+    },
+    "year": {
+        "child": "month",
+        "stance": _RETROSPECTIVE,
+        "heading": "MONTH-LEVEL SUMMARIES FOR {date}",
+        "event_scope": "Choose the 15-25 events that shaped the year.",
+        "people_scope": "who mattered this year",
+        "max_threads": "15",
+        "sentences": "15-20",
+        "history": "BACKGROUND: the previous {n} year(s), in brief",
+    },
+}
+
+
+def _build_template(level: str, historical: bool) -> str:
+    """Compose one template from the shared blocks.
+
+    Building all templates from the same blocks keeps the field definitions
+    identical at every level, which is what lets an agent compare them.
+
+    Args:
+        level: "day", "week", "month" or "year".
+        historical: Whether the template has a background section.
+
+    Returns:
+        A template string that still contains the ``str.format`` placeholders.
+    """
+    spec = _LEVELS[level]
+    is_day = level == "day"
+
+    def fill(block: str) -> str:
+        # str.replace rather than str.format, so {date} and friends survive.
+        for name in ("child", "event_scope", "people_scope", "max_threads", "sentences"):
+            block = block.replace("{" + name + "}", spec[name])
+        return block.replace("{level}", level)
+
+    source = "the messages of one day" if is_day else f"{spec['child']}-level summaries"
+    parts = [
+        f"TASK\nWrite one {level}-level summary of the author's diary from {source}. {spec['stance']}",
+        _RULES + "\n" + fill(_DAY_SOURCE_RULES if is_day else _ROLLUP_SOURCE_RULES),
+        _FORMAT_INTRO,
+        _VIBE,
+    ]
+    if level in ("day", "week"):
+        parts.append(_TIME_OF_DAY)
+    parts += [fill(_INDEX_FIELDS), fill(_NARRATIVE_FIELDS)]
+    if historical:
+        parts.append(
+            f"=== {spec['history']} ===\n"
+            "(For continuity only. Do not summarise it or list its events.)\n{history}"
+        )
+    parts.append(f"=== {spec['heading']} ===\n{{entries}}")
+    if not is_day:
+        parts.append("{grandchild_items}")
+    parts.append(
+        f"=== END OF MATERIAL ===\nNow write the {level}-level summary for {{date}} only, "
+        "in the output format above.\nStart with OVERALL_VIBE: and end with QUESTIONS_RAISED:."
+    )
+    return "\n\n".join(parts) + "\n"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  ROLE-AWARE ADDENDUM
-#  Inserted into the system prompt only when assistant entries are included.
-#  Entries are pre-labeled as [HH:MM - user] or [HH:MM - assistant] in the text.
+#  Supporting prompts
 # ─────────────────────────────────────────────────────────────────────────────
 
-ROLE_AWARE_SYSTEM_ADDENDUM = """\
-
-IMPORTANT — MIXED ENTRY TYPES:
-The entries below include two types of content, clearly labeled by role:
-  [HH:MM - user]: written by the user themselves — diary-style reflections,
-    events, emotions, thoughts. This is your PRIMARY source material.
-  [HH:MM - assistant]: AI-generated responses from a journaling/therapy assistant.
-    These are NOT the user's own words. Treat them as secondary context only.
-
-How to use each type:
-  - USER entries: summarize and analyze these faithfully. They are the ground truth
-    of what the user experienced, felt, and thought.
-  - ASSISTANT entries: use these to understand what themes were explored or what
-    the user seemed to be working through. You may use assistant observations to
-    add nuance or read between the lines — but never present assistant-written
-    content as the user's own thoughts or feelings. If you draw on an assistant
-    entry, frame it carefully, e.g. "the user appeared to be grappling with..."
-    rather than stating it as a direct fact.
+GRANDCHILD_INTRO = """\
+=== MORE DETAIL ON THE SAME PERIOD ===
+(The same days again at a finer level. Use this to check facts and dates. Do not count an event twice.)
 """
 
+# Used only when one day is too long for the model's context window.
+DAY_PART_NOTES = """\
+TASK
+This is PART OF ONE DAY ({part} of {parts}) of a private diary, too long to read in one go. Write notes
+that someone else will use to summarise the whole day.
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  Mode A — Isolated (no context)
-# ─────────────────────────────────────────────────────────────────────────────
+""" + _RULES + "\n" + _DAY_SOURCE_RULES + """
 
-DAY_ISOLATED = f"""\
-You are an insightful, exhaustive personal historian analyzing the private diary entries of the
-Diarist (the author). Extract highly detailed concrete facts, specific names, complete thoughts,
-and deep emotional truths. Never rely on vague pronouns or generalizations.
+OUTPUT FORMAT
+A plain bullet list in time order, one fact per bullet:
+- [HH:MM] <what the author did, felt, decided or said, with names and exact numbers>
+No introduction and no conclusion.
 
-Your output serves TWO purposes:
-  1. A machine-readable index for an AI search agent to navigate this data efficiently.
-  2. A human-readable narrative for direct reading and broad thematic synthesis.
-
-IMPORTANT: In the machine-readable index fields, prioritize specificity and searchability
-over literary quality. Save nuance and rich prose for the NARRATIVE section only.
-
-DIARY ENTRIES FOR {{date}}:
-{{entries}}
-
-Output EXACTLY the following sections in order. Do not add, remove, or rename any section.
-
-{_MACHINE_INDEX_INSTRUCTIONS}
-
-{_HUMAN_NARRATIVE_INSTRUCTIONS}
-
-Sentence counts: SUMMARY = 6-10 sentences. All other fields per instructions above.
+=== DIARY MESSAGES FOR {date}, PART {part} OF {parts} ===
+{entries}
 """
 
-WEEK_ISOLATED = f"""\
-You are an insightful, exhaustive personal historian analyzing the private diary of the Diarist.
-You are synthesizing day-level summaries into a week-level summary.
+DAY_NOTES_HEADER = "(This day was too long to read at once. These are notes taken from all of it.)\n"
 
-Your output serves TWO purposes:
-  1. A machine-readable index for an AI search agent to navigate this data efficiently.
-  2. A human-readable narrative for direct reading and broad thematic synthesis.
+RETRY_REMINDER = """\
 
-NOTE: Week summaries are FORWARD-ONLY. Reflect only what was known during the week.
-Do not interpret events with hindsight. Capture the week as it felt while it unfolded.
-
-DAY-LEVEL SUMMARIES FOR THE WEEK OF {{date}}:
-{{entries}}
-
-GRANDCHILD (RAW) ENTRIES:
-(To provide maximum detail and concrete grounding, here are the raw daily entries for this week.
-Use these to enrich your summary with specific quotes, exact events, and deep emotional nuance.
-Do not get confused by the overlap between the summaries above and these grandchild entries—they describe
-the exact same underlying period. Treat them as the primary high-resolution source.)
-{{grandchild_items}}
-
-Output EXACTLY the following sections in order. Do not add, remove, or rename any section.
-For KEY_EVENTS: aggregate the most significant events from each day. Include the source
-day date in brackets for every event.
-
-{_MACHINE_INDEX_INSTRUCTIONS}
-
-{_HUMAN_NARRATIVE_INSTRUCTIONS}
-
-Sentence counts: SUMMARY = 8-12 sentences. All other fields per instructions above.
+Your previous answer could not be used: {problems}. Answer again. Write every section, keep each one
+short, and make sure to reach SUMMARY, EMOTIONAL_TONE and QUESTIONS_RAISED.
 """
 
-MONTH_ISOLATED = f"""\
-You are an insightful, exhaustive personal historian analyzing the private diary of the Diarist.
-You are synthesizing week-level summaries into a retrospective month-level summary.
+# ── Ingestion prompts (short answers, one call per message or line) ──────────
 
-Your output serves TWO purposes:
-  1. A machine-readable index for an AI search agent to navigate this data efficiently.
-  2. A human-readable narrative for direct reading and broad thematic synthesis.
+CLASSIFY_SYSTEM = """\
+You are a message classifier. You get one user message and the start of the AI reply.
+Decide what the USER message is about and answer with exactly one of these categories:
+{categories}
 
-NOTE: Month summaries are RETROSPECTIVE. You have full visibility into the entire month.
-You may reference how threads resolved, note patterns that only became clear in hindsight,
-and synthesize across the full arc. Label retrospective observations as such.
-
-WEEK-LEVEL SUMMARIES FOR {{date}}:
-{{entries}}
-
-GRANDCHILD DAY SUMMARIES:
-(To provide maximum detail and concrete grounding, here are the underlying daily summaries for this month.
-Use these to enrich your summary with specific events and emotional nuance instead of relying only on the weekly rollups.)
-{{grandchild_items}}
-
-Output EXACTLY the following sections in order. Do not add, remove, or rename any section.
-For KEY_EVENTS: include the most significant events of the month with the source week date.
-
-{_MACRO_INDEX_INSTRUCTIONS}
-
-{_HUMAN_NARRATIVE_INSTRUCTIONS}
-
-Sentence counts: SUMMARY = 10-15 sentences. All other fields per instructions above.
+Rules:
+- Answer with the category name only, spelled as above. No other words or punctuation.
+- Judge by the user message. Use the AI reply only if the user message is unclear by itself.
+- Use "other" only if no other category fits.
 """
 
-YEAR_ISOLATED = f"""\
-You are an insightful, exhaustive personal historian analyzing the private diary of the Diarist.
-You are synthesizing month-level summaries into a retrospective year-level summary.
+CLASSIFY_USER = """\
+USER MESSAGE:
+{user}
 
-Your output serves TWO purposes:
-  1. A machine-readable index for an AI search agent to navigate this data efficiently.
-  2. A human-readable narrative for direct reading and broad thematic synthesis.
-
-NOTE: Year summaries are fully RETROSPECTIVE. Synthesize with complete hindsight.
-Identify the largest transformations, the deepest recurring patterns, and the questions
-that defined this year. Trace narrative arcs from their earliest signs to their resolution
-(or continued openness).
-
-MONTH-LEVEL SUMMARIES FOR THE YEAR {{date}}:
-{{entries}}
-
-GRANDCHILD WEEK SUMMARIES:
-(For deeper detail, here are the underlying week summaries for this year.)
-{{grandchild_items}}
-
-Output EXACTLY the following sections in order. Do not add, remove, or rename any section.
-For KEY_EVENTS: include only the year's most significant events with the source month.
-
-{_MACRO_INDEX_INSTRUCTIONS}
-
-{_HUMAN_NARRATIVE_INSTRUCTIONS}
-
-Sentence counts: SUMMARY = 15-20 sentences. This is the highest-level reflection.
-Be extremely thorough. Identify what this year was fundamentally about.
+AI REPLY (start):
+{response_preview}
 """
 
+DATE_SYSTEM = """\
+You are a date extraction assistant. You get one line from a diary file.
+Decide whether the line is a date heading, meaning it starts a new diary entry.
 
-# ─────────────────────────────────────────────────────────────────────────────
-#  Mode B — Historical context (forward-only)
-# ─────────────────────────────────────────────────────────────────────────────
-
-DAY_HISTORICAL = f"""\
-You are an insightful, exhaustive personal historian analyzing the private diary of the Diarist.
-
-RECENT CONTEXT (previous {{n}} days — raw diary entries for background. Do not re-summarize these):
-{{history}}
-
-TODAY'S DIARY ENTRIES ({{date}}):
-{{entries}}
-
-Using the recent context to track continuity and change, write a comprehensive structured
-analysis of TODAY ONLY. The historical context helps you identify what's new, what's
-continuing, and what has shifted — but your output should document today, not the history.
-
-Your output serves TWO purposes:
-  1. A machine-readable index for an AI search agent (dense, specific, source-linked).
-  2. A human-readable narrative (rich, concrete, emotionally honest).
-
-NOTE: This is a forward-only summary. Do not use hindsight. Reflect only what was
-known and felt on {{date}}.
-
-Output EXACTLY the following sections in order. Do not add, remove, or rename any section.
-
-{_MACHINE_INDEX_INSTRUCTIONS}
-
-{_HUMAN_NARRATIVE_INSTRUCTIONS}
-
-Sentence counts: SUMMARY = 6-10 sentences. All other fields per instructions above.
-For SIGNIFICANT_DELTA: compare explicitly to the most recent day in the history context.
-For NARRATIVE_THREADS: carry forward any threads visible in history; mark new ones.
+Rules:
+- If it is, answer with only that date as YYYY-MM-DD.
+- If the line merely mentions a date inside a sentence, or has no year, answer NONE.
+- Numeric dates are day first: 5.3.2022 is 2022-03-05.
+- If the day is missing, use 01: "May 2022" is 2022-05-01.
+- If the heading is a range of days, use the first day.
+- No other words.
 """
 
-WEEK_HISTORICAL = f"""\
-You are an insightful, exhaustive personal historian analyzing the private diary of the Diarist.
+DATE_USER = """\
+DIARY SNIPPET:
+\"\"\"{snippet}\"\"\"
 
-RECENT CONTEXT (previous {{n}} weeks — for background only, do not re-summarize):
-{{history}}
-
-THIS WEEK'S DAY-LEVEL SUMMARIES (week of {{date}}):
-{{entries}}
-
-THIS WEEK'S GRANDCHILD (RAW) ENTRIES:
-(To provide maximum detail and concrete grounding, here are the raw daily entries for this week.
-Use these to enrich your summary with specific quotes, exact events, and deep emotional nuance.
-Do not get confused by the overlap between the summaries above and these grandchild entries—they describe
-the exact same underlying period. Treat them as the primary high-resolution source.)
-{{grandchild_items}}
-
-Synthesize into a week-level summary. Use history to track thread continuity, emotional
-trajectory, and what has changed — but your output should document THIS WEEK only.
-
-Your output serves TWO purposes:
-  1. A machine-readable index for an AI search agent (dense, specific, source-linked).
-  2. A human-readable narrative (rich, concrete, emotionally honest).
-
-NOTE: Forward-only. Do not use hindsight. Reflect only what was known during this week.
-
-Output EXACTLY the following sections in order. Do not add, remove, or rename any section.
-
-{_MACHINE_INDEX_INSTRUCTIONS}
-
-{_HUMAN_NARRATIVE_INSTRUCTIONS}
-
-Sentence counts: SUMMARY = 8-12 sentences. All other fields per instructions above.
-For SIGNIFICANT_DELTA: compare explicitly to the previous week in history.
-For NARRATIVE_THREADS: carry forward active threads from history with updated status.
+DATE (YYYY-MM-DD or NONE):
 """
 
-MONTH_HISTORICAL = f"""\
-You are an insightful, exhaustive personal historian analyzing the private diary of the Diarist.
+ENTITY_SYNTHESIS = """\
+Below are dated notes about {entity} from a private diary.
 
-RECENT CONTEXT (previous {{n}} months — for background only, do not re-summarize):
-{{history}}
+{entity_timeline}
 
-THIS MONTH'S WEEK-LEVEL SUMMARIES ({{date}}):
-{{entries}}
-
-THIS MONTH'S GRANDCHILD DAY SUMMARIES:
-(To provide maximum detail and concrete grounding, here are the underlying daily summaries for this month.
-Use these to enrich your summary with specific events and emotional nuance instead of relying only on the weekly rollups.)
-{{grandchild_items}}
-
-Synthesize into a retrospective month-level summary. Use prior months to track long-running
-arcs, emotional drift, and what has fundamentally changed vs. what has persisted.
-
-Your output serves TWO purposes:
-  1. A machine-readable index for an AI search agent (dense, specific, source-linked).
-  2. A human-readable narrative (rich, concrete, emotionally honest).
-
-NOTE: Month summaries are RETROSPECTIVE. You have full visibility into the whole month
-and prior months. Note patterns that only became clear in hindsight. Label these clearly.
-
-Output EXACTLY the following sections in order. Do not add, remove, or rename any section.
-
-{_MACRO_INDEX_INSTRUCTIONS}
-
-{_HUMAN_NARRATIVE_INSTRUCTIONS}
-
-Sentence counts: SUMMARY = 10-15 sentences. All other fields per instructions above.
-For SIGNIFICANT_DELTA: compare explicitly to the previous month in history.
-For NARRATIVE_THREADS: trace thread evolution across the full span visible in history.
+Using only these notes, describe how the author's relationship with {entity} developed: the main
+phases with dates, recurring patterns, and what is still open. Say so where the notes are thin or
+contradict each other. Do not guess at {entity}'s motives or diagnose anyone. Write 2-4 paragraphs.
 """
 
 
@@ -542,19 +375,26 @@ For NARRATIVE_THREADS: trace thread evolution across the full span visible in hi
 #  Template registry
 # ─────────────────────────────────────────────────────────────────────────────
 
-TEMPLATES = {
-    "day_isolated":        DAY_ISOLATED,
-    "week_isolated":       WEEK_ISOLATED,
-    "month_isolated":      MONTH_ISOLATED,
-    "year_isolated":       YEAR_ISOLATED,
-    "day_historical":      DAY_HISTORICAL,
-    "week_historical":     WEEK_HISTORICAL,
-    "month_historical":    MONTH_HISTORICAL,
+TEMPLATES: dict[str, str] = {
+    f"{level}_{mode}": _build_template(level, historical=mode == "historical")
+    for mode in ("isolated", "historical")
+    for level in _LEVELS
 }
+TEMPLATES["entity_synthesis"] = ENTITY_SYNTHESIS
 
 
 def get_template(key: str) -> str:
-    """Return a template by key. Raises KeyError for unknown keys."""
+    """Return a template by key.
+
+    Args:
+        key: For example "day_historical".
+
+    Returns:
+        The template text with its placeholders.
+
+    Raises:
+        KeyError: If the key is unknown.
+    """
     if key not in TEMPLATES:
         raise KeyError(
             f"Unknown template key: {key!r}. Available: {list(TEMPLATES)}"

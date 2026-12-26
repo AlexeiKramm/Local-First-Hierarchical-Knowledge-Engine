@@ -1,37 +1,75 @@
 """
 diary_ingestor/assembler.py
 ===========================
-Merges staged entries from raw parsers into the SQLite database.
-Deduplicates incoming entries against existing entries in the database,
-ensuring idempotency and data integrity.
+Merges entries from the parsers into the SQLite database.
+
+Running it twice with the same input changes nothing. An incoming entry is skipped if
+the database already has
+  * the same entry (same id), or
+  * the same message from another export file, or
+  * the same Gemini message extracted slightly differently. Google changes the markup of
+    its exports, so a message does not always come out letter for letter.
+
+When a plain-text diary was edited, the old version of the entry is replaced. When only
+its date was corrected, the entry moves to the right day.
 """
 
 from __future__ import annotations
+
 import json
 import logging
+import re
 import sqlite3
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, Optional
 
-# Import canonical schemas and DB helpers
 from diary_core.schema import RawEntry
+from diary_core.staleness import read_pending_days, write_pending_days
 from mcp_server.db import (
+    DatabaseError,
+    generate_entry_id,
     get_db_connection,
     init_db,
-    upsert_raw_entry,
-    generate_entry_id,
-    DatabaseError
 )
 
 logger = logging.getLogger(__name__)
 
 LogCallback = Callable[[str], None]
 
+# Share of the shorter text that must be found in the other to call them versions of
+# one another.
+SAME_TEXT_RATIO = 0.8
+EDITED_LINES_RATIO = 0.5
+_COMPARE_CHARS = 2000
+
+
+def is_same_message(first: str, second: str) -> bool:
+    """Return True if two texts are the same message with different markup residue."""
+    a, b = (re.sub(r"\W+", "", text).lower() for text in (first, second))
+    shorter, longer = sorted((a, b), key=len)
+    if shorter in longer:
+        return True
+    shorter, longer = shorter[:_COMPARE_CHARS], longer[:_COMPARE_CHARS]
+    blocks = SequenceMatcher(None, shorter, longer, autojunk=False).get_matching_blocks()
+    # Ignore tiny accidental matches, which any two texts share.
+    return sum(block.size for block in blocks if block.size >= 8) >= SAME_TEXT_RATIO * len(shorter)
+
+
+def is_edited_version(old: str, new: str) -> bool:
+    """Return True if two diary texts share enough whole lines to be one entry, edited."""
+    old_lines, new_lines = (
+        {line.strip() for line in text.splitlines() if line.strip()} for text in (old, new)
+    )
+    if not old_lines or not new_lines:
+        return False
+    return len(old_lines & new_lines) >= EDITED_LINES_RATIO * min(len(old_lines), len(new_lines))
+
 
 class Assembler:
-    """Orchestrates merging parsed/staged raw diary logs into the SQLite store."""
+    """Merges parsed diary entries into the SQLite store."""
 
     def __init__(
         self,
@@ -47,168 +85,211 @@ class Assembler:
             log: Optional callback function to receive status update messages.
         """
         raw_path = Path(raw_entries_dir)
-        
+
         # Compatibility resolution: if a directory is passed (like raw_entries/),
         # resolve it to the database file in the parent folder.
         if raw_path.is_dir() or raw_path.name == "raw_entries":
             self.db_path = raw_path.parent / "diary.db"
         else:
             self.db_path = raw_path
-            
+
         self.log = log or (lambda m: None)
 
-    def assemble(self, staged_entries: list[dict]) -> dict[str, int]:
-        """Merge staged entries into the raw_entry database table.
+    def assemble(self, staged_entries: list[dict]) -> dict:
+        """Merge staged entries into the raw_entry table.
 
-        Performs O(N) date-grouped query checks to deduplicate incoming entries.
+        Everything happens in one transaction: either all entries are stored and their
+        dates are marked for summarising, or nothing changes.
 
         Args:
             staged_entries: List of dictionaries matching RawEntry properties
                 (date, time, source, source_file, role, text).
 
         Returns:
-            A status dictionary:
-            {"new_dates": int, "appended": int, "skipped_duplicates": int}
+            Counts under "new_dates", "appended", "skipped_duplicates" and "replaced",
+            plus "changed_dates", the sorted dates whose entries changed.
 
         Raises:
-            DatabaseError: If database insertion fails.
+            DatabaseError: If the database cannot be read or written.
         """
-        if not staged_entries:
-            return {"new_dates": 0, "appended": 0, "skipped_duplicates": 0}
+        counts = {"new_dates": 0, "appended": 0, "skipped_duplicates": 0, "replaced": 0}
+        by_date: dict[str, list[RawEntry]] = defaultdict(list)
+        for item in staged_entries:
+            if item.get("date") and (item.get("text") or "").strip():
+                by_date[item["date"]].append(_to_entry(item))
+        if not by_date:
+            return {**counts, "changed_dates": []}
 
-        # 1. Group staged entries by date
-        by_date: dict[str, list[dict]] = defaultdict(list)
-        for e in staged_entries:
-            date = e.get("date")
-            if not date:
-                continue
-            by_date[date].append(e)
-
-        new_dates = 0
-        appended = 0
-        skipped = 0
-
-        # Connect and initialize database if needed
         conn = get_db_connection(self.db_path)
-        init_db(conn)
-
         try:
-            # Wrap in a single transaction for maximum speed
+            init_db(conn)
+            changed: set[str] = set()
             with conn:
-                for date_str, new_items in sorted(by_date.items()):
-                    # Query existing entry IDs for this date in one quick check
-                    cursor = conn.execute("SELECT id FROM raw_entry WHERE date = ?", (date_str,))
-                    existing_ids = {row[0] for row in cursor.fetchall()}
-                    
-                    if not existing_ids:
-                        new_dates += 1
-
-                    added_this_day = 0
-                    for item in new_items:
-                        # Construct temporary RawEntry to compute its deterministic ID
-                        entry = RawEntry(
-                            date=date_str,
-                            time=item.get("time", "00:00:00"),
-                            source=item.get("source", "unknown"),
-                            source_file=item.get("source_file", ""),
-                            text=item.get("text", ""),
-                            role=item.get("role", "user")
-                        )
-                        entry_id = generate_entry_id(entry)
-
-                        # Skip if this specific entry is already in the database
-                        if entry_id in existing_ids:
-                            skipped += 1
-                            continue
-
-                        # Insert into database
-                        upsert_raw_entry(conn, entry)
-                        existing_ids.add(entry_id)
-                        added_this_day += 1
-                        appended += 1
-
-                    if added_this_day > 0:
-                        status_label = "[NEW]" if new_dates and added_this_day == len(new_items) else "[UPD]"
-                        self.log(f"  {status_label} {date_str} in DB — +{added_this_day} entries")
-
-            logger.info("Assembly transaction complete: %d records added.", appended)
-            return {
-                "new_dates": new_dates,
-                "appended": appended,
-                "skipped_duplicates": skipped
-            }
+                for date_str, entries in sorted(by_date.items()):
+                    if self._merge_day(conn, date_str, entries, counts):
+                        changed.add(date_str)
+                changed |= self._remove_misdated(conn, by_date, counts)
+                if changed:
+                    write_pending_days(conn, read_pending_days(conn) | changed)
+            logger.info("Assembly complete: %d records added.", counts["appended"])
+            return {**counts, "changed_dates": sorted(changed)}
         except sqlite3.Error as e:
             logger.error("Failed to assemble staged entries to database: %s", e)
             raise DatabaseError(f"Assembly failed: {e}") from e
         finally:
             conn.close()
 
-#TODO Will be deleted in the future, once the summarization part is made to work by reading data from the SQLite database, thus making the merged_diary.json unnecessary.
-# First the database summariser should be ensured to function correctly.
-    def regenerate_merged(self, output_path: str | Path) -> int:
-        """Query raw_entry table and generate a monolithic merged_diary.json file.
+    def _merge_day(
+        self, conn: sqlite3.Connection, date_str: str, entries: list[RawEntry], counts: dict[str, int],
+    ) -> bool:
+        """Merge the entries of one date, updating ``counts``. Return True if anything changed."""
+        rows = conn.execute(
+            "SELECT id, time, source, source_file, role, text FROM raw_entry WHERE date = ?", (date_str,)
+        ).fetchall()
+        ids = {row["id"] for row in rows}
+        messages = {(row["time"], row["role"], row["text"]) for row in rows}
+        stored_gemini = defaultdict(list)
+        for row in rows:
+            if row["source"] == "gemini":
+                stored_gemini[(row["time"], row["role"], row["source_file"])].append(row["text"])
+        staged_gemini = Counter(
+            (e.time, e.role, e.source_file) for e in entries if e.source == "gemini"
+        )
+        staged_ids = {generate_entry_id(e) for e in entries}
 
-        Ensures full backwards compatibility with legacy analysis scripts.
+        added = replaced = 0
+        for entry in entries:
+            entry_id = generate_entry_id(entry)
+            message = (entry.time, entry.role, entry.text)
+            # Timestamps have seconds, so one message per role and second is the rule. Only
+            # when the export holds several is the text needed to tell them apart.
+            slot = (entry.time, entry.role, entry.source_file)
+            known_gemini = entry.source == "gemini" and slot in stored_gemini and (
+                staged_gemini[slot] == 1
+                or any(is_same_message(entry.text, text) for text in stored_gemini[slot])
+            )
+            if entry_id in ids or message in messages or known_gemini:
+                counts["skipped_duplicates"] += 1
+                continue
+            if entry.source == "old_diary":
+                for row in rows:
+                    outdated = (
+                        row["id"] in ids and row["id"] not in staged_ids
+                        and row["source"] == "old_diary" and row["source_file"] == entry.source_file
+                        and is_edited_version(row["text"], entry.text)
+                    )
+                    if outdated:
+                        conn.execute("DELETE FROM raw_entry WHERE id = ?", (row["id"],))
+                        ids.discard(row["id"])
+                        replaced += 1
+            # Written here rather than with db.upsert_raw_entry(), which commits after every
+            # row and would break the all-or-nothing transaction.
+            conn.execute(
+                "INSERT INTO raw_entry (id, date, time, source, source_file, role, text) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (entry_id, entry.date, entry.time, entry.source, entry.source_file, entry.role, entry.text),
+            )
+            ids.add(entry_id)
+            messages.add(message)
+            added += 1
+
+        if added:
+            counts["new_dates"] += not rows
+            counts["appended"] += added
+            counts["replaced"] += replaced
+            note = f", {replaced} edited" if replaced else ""
+            self.log(f"  {'[UPD]' if rows else '[NEW]'} {date_str} in DB — +{added} entries{note}")
+        return bool(added)
+
+    def _remove_misdated(
+        self, conn: sqlite3.Connection, by_date: dict[str, list[RawEntry]], counts: dict[str, int],
+    ) -> set[str]:
+        """Remove text-diary entries that are now staged, word for word, under another date.
+
+        Returns:
+            The dates that lost an entry.
+        """
+        staged: dict[tuple[str, str], set[str]] = defaultdict(set)
+        for entry in (e for entries in by_date.values() for e in entries if e.source == "old_diary"):
+            staged[(entry.source_file, entry.text)].add(entry.date)
+        emptied: set[str] = set()
+        if not staged:
+            return emptied
+        rows = conn.execute(
+            "SELECT id, date, source_file, text FROM raw_entry WHERE source = 'old_diary'"
+        ).fetchall()
+        for row in rows:
+            dates = staged.get((row["source_file"], row["text"]))
+            if dates and row["date"] not in dates:
+                conn.execute("DELETE FROM raw_entry WHERE id = ?", (row["id"],))
+                emptied.add(row["date"])
+                counts["replaced"] += 1
+                self.log(f"  [MOV] entry moved from {row['date']} to {min(dates)}")
+        return emptied
+
+    def regenerate_merged(self, output_path: str | Path) -> int:
+        """Export all raw entries to one merged_diary.json file.
+
+        The desktop summariser window reads this file.
 
         Args:
             output_path: Destination path to save the merged JSON file.
 
         Returns:
             The total number of entries written.
+
+        Raises:
+            DatabaseError: If reading the database or writing the file fails.
         """
         output_path = Path(output_path)
         logger.info("Regenerating monolithic merged JSON at %s", output_path)
 
         conn = get_db_connection(self.db_path)
         try:
-            cursor = conn.execute(
-                """
-                SELECT date, time, source, source_file, role, text
-                FROM raw_entry
-                ORDER BY date ASC, time ASC
-                """
-            )
-            rows = cursor.fetchall()
-            
-            by_date = defaultdict(list)
-            for row in rows:
-                date, time, source, source_file, role, text = row
+            by_date: dict[str, list[dict]] = defaultdict(list)
+            for date, time, source, source_file, role, text in conn.execute(
+                "SELECT date, time, source, source_file, role, text FROM raw_entry ORDER BY date, time"
+            ):
                 by_date[date].append({
                     "time": time,
                     "source": source,
                     "source_file": source_file or "",
                     "role": role,
-                    "text": text
+                    "text": text,
                 })
-
-            merged_entries = [
-                {"date": d, "entries": entries}
-                for d, entries in sorted(by_date.items())
-            ]
-
-            total = sum(len(d["entries"]) for d in merged_entries)
-            dates = [d["date"] for d in merged_entries]
-            date_range = {"start": dates[0], "end": dates[-1]} if dates else {}
-
+            dates = list(by_date)
+            total = sum(len(entries) for entries in by_date.values())
             output = {
                 "metadata": {
                     "created": datetime.now().isoformat(timespec="seconds"),
-                    "total_days": len(merged_entries),
+                    "total_days": len(dates),
                     "total_entries": total,
-                    "date_range": date_range,
+                    "date_range": {"start": dates[0], "end": dates[-1]} if dates else {},
                     "format_version": "2.0",
                 },
-                "entries": merged_entries,
+                "entries": [{"date": d, "entries": entries} for d, entries in by_date.items()],
             }
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
             with open(output_path, "w", encoding="utf-8") as f:
                 json.dump(output, f, indent=2, ensure_ascii=False)
 
-            self.log(f"  ✓ Regenerated merged JSON — {len(merged_entries)} days, {total} entries → {output_path.name}")
+            self.log(f"  ✓ Regenerated merged JSON — {len(dates)} days, {total} entries → {output_path.name}")
             return total
         except (sqlite3.Error, OSError) as e:
             logger.error("Failed to regenerate merged JSON: %s", e)
             raise DatabaseError(f"Regeneration of merged JSON failed: {e}") from e
         finally:
             conn.close()
+
+
+def _to_entry(item: dict) -> RawEntry:
+    """Convert a parser's dict to a RawEntry, filling in defaults."""
+    return RawEntry(
+        date=item["date"],
+        time=item.get("time", "00:00:00"),
+        source=item.get("source", "unknown"),
+        source_file=item.get("source_file", ""),
+        text=item["text"],
+        role=item.get("role", "user"),
+    )

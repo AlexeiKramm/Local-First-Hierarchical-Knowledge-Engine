@@ -5,13 +5,23 @@
     "api_key": ""
   },
   "analyzer": {
-    "api_base": "https://openrouter.ai/api",
-    "model": "deepseek/deepseek-v4-pro",
+    "api_base": "http://localhost:8080",
+    "model": "local-model",
     "api_key": ""
   },
   "diary_categories": [
     "personal_reflection",
     "work_and_projects",
     "daily_logs"
-  ]
+  ],
+  "summarization": {
+    "history_n": 4,
+    "rollup_history_n": 3,
+    "history_roles": ["user", "assistant"],
+    "context_window": 32768,
+    "max_tokens": 8192,
+    "temperature": 0.3,
+    "concurrency": 1,
+    "timeout_seconds": 1800
+  }
 }

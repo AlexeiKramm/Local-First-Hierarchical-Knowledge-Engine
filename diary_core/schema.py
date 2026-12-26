@@ -112,6 +112,7 @@ class SummaryUnit:
     thinking_trace: Optional[str] = None
     source_units: list[str] = field(default_factory=list)   # child period_start strings
     source_entry_count: int = 0
+    source_hash: Optional[str] = None          # fingerprint of the input, see staleness.py
     token_count_input: Optional[int] = None
     token_count_output: Optional[int] = None
     model_used: Optional[str] = None

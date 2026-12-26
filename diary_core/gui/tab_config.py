@@ -23,7 +23,7 @@ from .app import DARK
 def _project_root() -> Path:
     """Return the project root (the inner diary_core git repo directory)."""
     # This file is at: <root>/diary_core/gui/tab_config.py
-    return Path(__file__).resolve().parents[3]
+    return Path(__file__).resolve().parents[2]
 
 
 # tkcalendar is an optional dependency. Fall back to plain text entries if not installed.
@@ -151,7 +151,7 @@ class ConfigTab(ttk.Frame):
         sliders_frame = ttk.LabelFrame(p, text="Context Settings", padding=10)
         sliders_frame.pack(fill="x", padx=14, pady=(0, 6))
 
-        self.history_n_var = tk.IntVar(value=7)
+        self.history_n_var = tk.IntVar(value=4)
         self._make_slider(
             sliders_frame,
             "History window N (Mode B — number of previous raw days shown as context):",

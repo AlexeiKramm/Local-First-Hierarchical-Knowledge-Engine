@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Optional
 
 from diary_core.schema import SummaryUnit
+from diary_core.staleness import read_pending_days, write_pending_days
 from mcp_server.db import (
     DatabaseError,
     get_summary,
@@ -106,6 +107,61 @@ class ProgressManager:
                 for row in cursor.fetchall()
             ]
         except (sqlite3.Error, DatabaseError) as e:
+            raise ProgressError(str(e)) from e
+
+    def load_by_key(self, unit: str) -> dict[str, SummaryUnit]:
+        """Load all summaries of a level as {period_start: summary}, in time order.
+
+        Args:
+            unit: The summary level ("day", "week", "month", "year").
+
+        Raises:
+            ProgressError: If the database query fails.
+        """
+        return {summary.period_start: summary for summary in self.load_all_units(unit)}
+
+    # ── Changed days ───────────────────────────────────────────────────────
+
+    def pending_days(self) -> set[str]:
+        """Return dates whose entries changed after they were last summarised.
+
+        Raises:
+            ProgressError: If the database query fails.
+        """
+        try:
+            return read_pending_days(self._conn)
+        except sqlite3.Error as e:
+            raise ProgressError(str(e)) from e
+
+    def removed_days(self) -> set[str]:
+        """Return changed dates that no longer have any entry.
+
+        Raises:
+            ProgressError: If the database query fails.
+        """
+        try:
+            return {
+                day for day in read_pending_days(self._conn)
+                if not self._conn.execute("SELECT 1 FROM raw_entry WHERE date = ?", (day,)).fetchone()
+            }
+        except sqlite3.Error as e:
+            raise ProgressError(str(e)) from e
+
+    def clear_pending_day(self, key: str) -> None:
+        """Take a date off the list of changed days, once its summary is saved.
+
+        Args:
+            key: The date (YYYY-MM-DD).
+
+        Raises:
+            ProgressError: If the database write fails.
+        """
+        try:
+            pending = read_pending_days(self._conn)
+            if key in pending:
+                with self._conn:
+                    write_pending_days(self._conn, pending - {key})
+        except sqlite3.Error as e:
             raise ProgressError(str(e)) from e
 
     # ── Resume logic ───────────────────────────────────────────────────────

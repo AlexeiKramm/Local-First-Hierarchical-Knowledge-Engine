@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 def _project_root() -> Path:
     """Return the project root (the inner diary_core git repo directory)."""
     # This file is at: <root>/diary_ingestor/gui/tab_gemini.py
-    return Path(__file__).resolve().parents[3]
+    return Path(__file__).resolve().parents[2]
 
 
 def _cache_dir() -> Path:
@@ -306,7 +306,7 @@ class GeminiTab(ttk.Frame):
         # Load checkpoint status
         from ..progress_store import ProgressStore
         store = ProgressStore(str(_cache_dir()))
-        cp = store.load_classify_checkpoint(self._source_file)
+        cp = store.load_classify_checkpoint(self._source_file, self._messages)
         self._checkpoint = cp
         if cp:
             self._checkpoint_status_var.set(f"Checkpoint found: {len(cp)}/{n} already classified")
@@ -365,7 +365,7 @@ class GeminiTab(ttk.Frame):
             self._checkpoint = {}
             self._clog("Force reclassify: cleared existing checkpoint.")
         else:
-            self._checkpoint = store.load_classify_checkpoint(self._source_file)
+            self._checkpoint = store.load_classify_checkpoint(self._source_file, self._messages)
             already = len(self._checkpoint)
             if already:
                 self._clog(f"Resuming from checkpoint: {already}/{len(self._messages)} already done.")
@@ -385,7 +385,7 @@ class GeminiTab(ttk.Frame):
             self.update_idletasks()
 
         def on_checkpoint(cp: dict):
-            store.save_classify_checkpoint(self._source_file, cp)
+            store.save_classify_checkpoint(self._source_file, cp, self._messages)
             self._checkpoint = cp
 
         self.app.set_status("Classifying…")

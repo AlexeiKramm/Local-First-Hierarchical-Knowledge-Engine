@@ -8,18 +8,21 @@ Output entries for assembler: {date, time, source, source_file, role, text, cate
 """
 from __future__ import annotations
 
-import json
-import os
+import hashlib
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
+from zoneinfo import ZoneInfo
 
 try:
     from bs4 import BeautifulSoup
     BS4_AVAILABLE = True
 except ImportError:
     BS4_AVAILABLE = False
+
+from diary_core.llm_client import LLMError, LLMUnavailableError
+from diary_core.prompt_templates import CLASSIFY_SYSTEM, CLASSIFY_USER
 
 LogCallback = Callable[[str], None]
 
@@ -32,24 +35,17 @@ DEFAULT_CATEGORIES = [
     "other",
 ]
 
-_CLASSIFY_SYSTEM = """\
-You are a message classifier. You will be given a conversation snippet (user message + AI response).
-Classify it into EXACTLY ONE of these categories:
-{categories}
+# Enough for a model that thinks first. Others stop by themselves after the category.
+ANSWER_TOKENS = 2048
+CHECKPOINT_EVERY = 10
+MAX_FAILURES_IN_A_ROW = 3
 
-Rules:
-- Reply with ONLY the category name, nothing else.
-- No punctuation, no explanation, no extra words.
-- If uncertain, use "other".
-"""
+# Offsets of the zone names Google writes, and the zone the diary is kept in.
+HOME_ZONE = "Europe/Helsinki"
+_ZONE_HOURS = {"EET": 2, "EEST": 3, "UTC": 0, "GMT": 0}
 
-_CLASSIFY_USER = """\
-USER MESSAGE:
-{user}
-
-AI RESPONSE (excerpt):
-{response_preview}
-"""
+# Every activity in the export is one top-level block that starts with this tag.
+_ACTIVITY_START = re.compile(r'(?=<div class="outer-cell)')
 
 
 # ── Step 1: HTML Parsing ──────────────────────────────────────────────────
@@ -58,14 +54,28 @@ def _clean_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _to_home_time(moment: datetime, zone: str) -> datetime:
+    """Return the local time that applied on that date.
+
+    Google writes a whole export in the offset of the day it was made, so an export made in
+    winter shows summer messages one hour early. Unknown zones are left as they are.
+    """
+    if zone not in _ZONE_HOURS:
+        return moment
+    fixed = moment.replace(tzinfo=timezone(timedelta(hours=_ZONE_HOURS[zone])))
+    return fixed.astimezone(ZoneInfo(HOME_ZONE)).replace(tzinfo=None)
+
+
 def _parse_datetime(raw: str) -> Optional[str]:
+    zone = re.search(r"\s([A-Z]{2,5})$", raw.strip())
     raw_no_tz = re.sub(r"\s+[A-Z]{2,5}$", "", raw.strip()).strip()
     for fmt in [
         "%b %d, %Y, %I:%M:%S %p", "%b %d, %Y, %H:%M:%S",
         "%B %d, %Y, %I:%M:%S %p", "%B %d, %Y, %H:%M:%S",
     ]:
         try:
-            return datetime.strptime(raw_no_tz, fmt).isoformat()
+            moment = datetime.strptime(raw_no_tz, fmt)
+            return _to_home_time(moment, zone.group(1) if zone else "").isoformat()
         except ValueError:
             continue
     return None
@@ -144,19 +154,22 @@ def _extract_fields(full_text: str, cell=None) -> Optional[dict]:
 
 
 def _parse_with_bs4(html: str) -> list[dict]:
-    soup = BeautifulSoup(html, "html.parser")
+    """Parse the export one activity at a time.
+
+    Building one tree for a whole 40 MB export takes minutes and most of a gigabyte.
+    Activities are independent, so each block gets a small tree of its own.
+    """
     messages = []
-    for outer in soup.find_all("div", class_=lambda c: c and "outer-cell" in c):
-        cell = outer.find(
+    for block in _ACTIVITY_START.split(html):
+        if "Prompted" not in block:
+            continue
+        cell = BeautifulSoup(block, "html.parser").find(
             "div",
             class_=lambda c: c and "content-cell" in c and "mdl-typography--body-1" in c,
         )
         if cell is None:
             continue
-        full_text = cell.get_text(" ", strip=False)
-        if "Prompted" not in full_text:
-            continue
-        msg = _extract_fields(full_text, cell)
+        msg = _extract_fields(cell.get_text(" ", strip=False), cell)
         if msg:
             messages.append(msg)
     return messages
@@ -186,7 +199,21 @@ def parse_gemini_html(filepath: str, log: Optional[LogCallback] = None) -> list[
         html = f.read()
     messages = _parse_with_bs4(html) if BS4_AVAILABLE else _parse_with_regex(html)
     _log(f"  Parsed {len(messages)} messages from {Path(filepath).name}")
+    undated = sum(1 for m in messages if not m["datetime_parsed"])
+    if undated:
+        _log(f"  ⚠ {undated} message(s) have no readable date and will be left out")
     return messages
+
+
+def message_key(message: dict) -> str:
+    """Return an identifier for a message that stays the same in later exports.
+
+    Google lists the newest activity first, so a message's position changes with every
+    export and cannot be used to remember its category.
+    """
+    when = message.get("datetime_parsed") or message.get("datetime_raw", "")
+    text = f"{when}|{message.get('user', '')}"
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 
@@ -238,49 +265,60 @@ def classify_messages(
     stop_event=None,
 ) -> dict[int, str]:
     """
-    Classify messages. Skips entries already in checkpoint.
-    Returns updated checkpoint dict {index: category}.
+    Classify every message that is not in the checkpoint yet.
 
-    on_progress(current, total, category) -- called after each classification
-    on_checkpoint(checkpoint) -- called periodically to persist state
-    stop_event -- threading.Event; if set, stops processing
+    A message the model could not classify is left out of the result, so the next run
+    tries it again. Recording it as "other" would drop it from the diary for good.
+
+    Args:
+        messages: Output of ``parse_gemini_html``.
+        categories: Allowed category names.
+        llm_client: Client whose ``complete`` returns text.
+        checkpoint: {message index: category} from earlier runs.
+        on_progress: Called with (current, total, category).
+        on_checkpoint: Called regularly with the result so far.
+        stop_event: Stops classification when set.
+
+    Returns:
+        The checkpoint extended with the new classifications.
+
+    Raises:
+        LLMError: If the server is unreachable or fails several times in a row. The
+            result so far is checkpointed first.
     """
-    system_prompt = _CLASSIFY_SYSTEM.format(
+    system_prompt = CLASSIFY_SYSTEM.format(
         categories="\n".join(f"- {c}" for c in categories)
     )
     total = len(messages)
-    result = dict(checkpoint)  # make a copy to build on
-
-    for i, msg in enumerate(messages):
-        if stop_event and stop_event.is_set():
-            break
-        if i in result:
+    result = dict(checkpoint)
+    failures = 0
+    try:
+        for i, msg in enumerate(messages):
+            if stop_event and stop_event.is_set():
+                break
+            if i not in result:
+                user_content = CLASSIFY_USER.format(
+                    user=msg.get("user", "")[:600],
+                    response_preview=msg.get("response", "")[:400],
+                )
+                try:
+                    answer = llm_client.complete(
+                        system_prompt, user_content, max_tokens=ANSWER_TOKENS, temperature=0.0,
+                    )
+                except LLMError as exc:
+                    failures += 1
+                    if isinstance(exc, LLMUnavailableError) or failures == MAX_FAILURES_IN_A_ROW:
+                        raise
+                    continue
+                failures = 0
+                result[i] = _match_category(answer, categories)
+                if on_checkpoint and len(result) % CHECKPOINT_EVERY == 0:
+                    on_checkpoint(result)
             if on_progress:
                 on_progress(i + 1, total, result[i])
-            continue
-
-        user_content = _CLASSIFY_USER.format(
-            user=msg.get("user", "")[:600],
-            response_preview=msg.get("response", "")[:400],
-        )
-        try:
-            raw = llm_client.complete(system_prompt, user_content, max_tokens=20, temperature=0.0)
-            cat = _match_category(raw, categories)
-        except Exception:
-            cat = next((c for c in categories if c.lower() == "other"), categories[-1])
-
-        result[i] = cat
-        if on_progress:
-            on_progress(i + 1, total, cat)
-
-        # Checkpoint every 10 classifications
-        if on_checkpoint and (i + 1) % 10 == 0:
+    finally:
+        if on_checkpoint:
             on_checkpoint(result)
-
-    # Final checkpoint save
-    if on_checkpoint:
-        on_checkpoint(result)
-
     return result
 
 
