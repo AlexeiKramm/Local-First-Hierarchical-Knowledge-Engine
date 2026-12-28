@@ -192,6 +192,19 @@ def test_empty_api_key_omits_authorization_header_and_root_path(server):
     assert "Authorization" not in headers
 
 
+def test_the_answer_format_of_llama_cpp_itself_is_understood(server):
+    """Without "/v1" in the address, llama.cpp sends a bare list with nested vectors."""
+    rows = [{"index": i, "embedding": [fake_vector(text).tolist()]} for i, text in enumerate(["b", "a"])]
+    server.replies = [json.dumps(rows[::-1]).encode()]
+    embedder = HttpEmbedder(replace(SETTINGS, api_base=server.url), timeout_seconds=5.0, retries=0)
+    assert np.allclose(embedder.embed_documents(["b", "a"]), np.vstack([fake_vector("b"), fake_vector("a")]), atol=1e-5)
+
+    two_vectors = [{"index": 0, "embedding": [[1.0] * 32, [1.0] * 32]}]  # one per token: pooling is off
+    server.replies = [json.dumps(two_vectors).encode()]
+    with pytest.raises(EmbeddingBackendError):
+        embedder.embed_query("x")
+
+
 def test_rate_limit_429_is_retried(server):
     """HTTP 429 is treated as transient and retried."""
     settings = replace(SETTINGS, api_base=server.url)

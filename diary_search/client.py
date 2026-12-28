@@ -230,10 +230,11 @@ class HttpEmbedder:
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise EmbeddingBackendError("invalid JSON from embedding server") from None
 
-        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        # OpenAI's format is {"data": [...]}. llama.cpp's own "/embeddings" address, without "/v1",
+        # sends the bare list, with each vector wrapped in one more list.
+        rows = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
             raise EmbeddingBackendError("unexpected embedding reply structure") from None
-
-        rows = payload["data"]
         if len(rows) != expected_count:
             raise EmbeddingBackendError(f"unexpected embedding row count: {len(rows)} != {expected_count}") from None
 
@@ -249,6 +250,8 @@ class HttpEmbedder:
             if ordered[index] is not None:
                 raise EmbeddingBackendError("duplicate embedding index in reply") from None
             embedding = row.get("embedding")
+            if isinstance(embedding, list) and len(embedding) == 1 and isinstance(embedding[0], list):
+                embedding = embedding[0]
             if not isinstance(embedding, list) or len(embedding) != dims:
                 raise EmbeddingBackendError("unexpected embedding vector length") from None
             if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in embedding):
