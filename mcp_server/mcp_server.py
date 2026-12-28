@@ -14,19 +14,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp.server.fastmcp import FastMCP
 from pydantic import BeforeValidator, Field
 
+from diary_search.opening import DEFAULT_WINDOW_CHARS, open_item
+from diary_search.service import SearchService
+from diary_search.settings import load_embedding_settings
+from diary_search.types import (
+    DEFAULT_LIMIT,
+    LEVEL_FILTERS,
+    MAX_LIMIT,
+    ROLE_FILTERS,
+    SEARCH_MODES,
+    EmbeddingSettings,
+    SearchRequest,
+)
 from mcp_server.agent_guide import MANUAL, SERVER_INSTRUCTIONS
 from mcp_server.auth import BearerAuthMiddleware, MissingPasswordError, resolve_password
 from mcp_server.db import (
     DatabaseError,
     get_db_connection,
-    get_entity_profile as db_get_entity_profile,
     get_raw_entries_by_date,
-    get_summary as db_get_summary,
     list_entity_profiles,
     list_raw_dates,
-    list_summaries as db_list_summaries,
     list_week_ends,
 )
+from mcp_server.db import get_entity_profile as db_get_entity_profile
+from mcp_server.db import get_summary as db_get_summary
+from mcp_server.db import list_summaries as db_list_summaries
 from mcp_server.periods import (
     get_closest_files,  # noqa: F401  (still importable from here, as before)
     missing_period_hint,
@@ -65,6 +77,8 @@ mcp = FastMCP("Personal Historian Diary MCP", instructions=SERVER_INSTRUCTIONS, 
 # ─── Path Configuration ───────────────────────────────────────────────────────
 # Data directory at the project root
 BASE_DIR = Path(__file__).resolve().parent.parent / "data"
+CONFIG_FILE = BASE_DIR.parent / "config" / "ingest_config.json"
+ENV_FILE = BASE_DIR.parent / ".env"
 # ─── Database Connection ──────────────────────────────────────────────────────
 DB_PATH_ENV = "DIARY_DB_PATH"
 
@@ -93,6 +107,25 @@ def resolve_db_path(configured: str | None) -> str:
 
 _DB_PATH = resolve_db_path(None)
 _db_conn: sqlite3.Connection | None = None
+_search_service: SearchService | None = None
+
+
+def _get_search_service() -> SearchService:
+    """Return the lazily initialised SearchService for the current database."""
+    global _search_service
+    if _search_service is not None:
+        return _search_service
+
+    vectors_path = Path(_DB_PATH).resolve().with_name("diary-vectors.db")
+    problem: str | None = None
+    try:
+        settings = load_embedding_settings(CONFIG_FILE, ENV_FILE, os.environ)
+    except ValueError as exc:
+        settings = EmbeddingSettings()
+        problem = str(exc)
+
+    _search_service = SearchService(vectors_path, settings, problem=problem)
+    return _search_service
 
 def _get_db() -> sqlite3.Connection:
     """Get or lazily initialize the database connection.
@@ -589,6 +622,159 @@ def search_full_text(
         response["note"] = f"offset={offset} is past the last hit."
     response["results"] = results
     return to_json(response)
+
+
+@mcp.tool(structured_output=False)
+def search_diary(
+    query: Annotated[
+        str,
+        Field(
+            description="Write it like the diary itself: people, places, things and feelings, "
+            "not 'when did I ...'. 1 to 2,000 characters."
+        ),
+    ],
+    mode: Annotated[
+        str,
+        Field(
+            description="'hybrid' (default) combines words and meaning and works best for most topics "
+            "and events; 'meaning' searches by meaning only for feelings, themes and indirect phrasing.",
+            json_schema_extra={"enum": list(SEARCH_MODES)},
+        ),
+    ] = "hybrid",
+    date_from: DateFrom = None,
+    date_to: DateTo = None,
+    level: Annotated[
+        str,
+        Field(
+            description="'raw' for messages, 'summaries' for all summary levels, or one of day/week/month/year.",
+            json_schema_extra={"enum": list(LEVEL_FILTERS)},
+        ),
+    ] = "raw",
+    role: Annotated[
+        str,
+        Field(
+            description="For raw entries only: 'both', 'user' or 'assistant'. Ignored for summaries.",
+            json_schema_extra={"enum": list(ROLE_FILTERS)},
+        ),
+    ] = "both",
+    limit: Annotated[int, Field(description="Maximum results to return (1 to 100).")] = DEFAULT_LIMIT,
+) -> str:
+    """
+    Searches the diary by words and meaning, returning a ranked list of candidate entries.
+
+    WHEN TO USE:
+      - mode="hybrid" (default): most questions about a topic or an event. Found the most in testing.
+      - mode="meaning": feelings, themes and things rarely named directly.
+      - For names, exact terms, "did I ever mention X", or finding/counting every mention, use
+        search_full_text instead.
+
+    HOW TO QUERY: Write the query like the diary itself (people, places, things, feelings), not as
+    a question ("when did I ..."). For open questions such as "situations where I felt sad", send
+    several differently worded queries, raise limit to 30 or more, and combine the results with day
+    and week summaries, because search returns the best matches, not every match. Use
+    level="summaries" for periods and themes.
+
+    RETURNS: JSON with `query`, `mode`, `searched_by`, optional `warning`/`index_warning`/`note`,
+    and `results` of {id, level, role (raw only), date, matched_by, snippet}. Results are
+    candidates: read snippet, date and role, then open only what looks relevant with open_entry(id).
+    Prefer open_entry to get_raw_entry for a single message, because a whole day can be huge. User
+    messages can hold pasted text.
+    """
+    cleaned_query = query.strip()
+    if not cleaned_query:
+        return to_json({"error": "query must not be empty (1 to 2,000 characters)."})
+    if len(cleaned_query) > 2000:
+        return to_json({"error": "query is too long (maximum 2,000 characters)."})
+    if mode not in SEARCH_MODES:
+        return to_json({
+            "error": (
+                f"Unknown mode '{mode}'. Valid: {', '.join(SEARCH_MODES)}. "
+                "For exact word search, use search_full_text."
+            )
+        })
+    if level not in LEVEL_FILTERS:
+        return to_json({"error": f"Unknown level '{level}'. Valid: {', '.join(LEVEL_FILTERS)}."})
+    if role not in ROLE_FILTERS:
+        return to_json({"error": f"Unknown role '{role}'. Valid: {', '.join(ROLE_FILTERS)}."})
+    if isinstance(limit, bool) or limit < 1 or limit > MAX_LIMIT:
+        return to_json({"error": f"limit must be between 1 and {MAX_LIMIT}."})
+
+    try:
+        start, end = parse_date_range(date_from, date_to)
+        conn = _get_db()
+        request = SearchRequest(
+            query=cleaned_query,
+            date_from=start,
+            date_to=end,
+            level=level,
+            role=role,
+            limit=limit,
+            mode=mode,
+        )
+        response = _get_search_service().search(conn, request)
+        if response["searched_by"] != "meaning":
+            index_warning = describe_unindexed(_get_unindexed(conn), SEARCH_SCOPES[level], start, end)
+            if index_warning:
+                # Keep keys ordered consistently with index_warning before note and results.
+                ordered: dict[str, Any] = {
+                    "query": response["query"],
+                    "mode": response["mode"],
+                    "searched_by": response["searched_by"],
+                }
+                if "warning" in response:
+                    ordered["warning"] = response["warning"]
+                ordered["index_warning"] = index_warning
+                if "note" in response:
+                    ordered["note"] = response["note"]
+                ordered["results"] = response["results"]
+                response = ordered
+    except (ValueError, RuntimeError) as exc:
+        return to_json({"error": str(exc)})
+    except sqlite3.Error as exc:
+        return to_json({"error": f"Search failed: {exc}"})
+
+    return to_json(response)
+
+
+@mcp.tool(structured_output=False)
+def open_entry(
+    id: Annotated[
+        str,
+        Field(
+            description="Entry or summary id returned by search_diary, e.g. 'abc123', "
+            "'abc123@12000' or 'day:2024-05-01'."
+        ),
+    ],
+    offset: Annotated[
+        int | None,
+        Field(description="Start reading a raw entry at this exact character offset."),
+    ] = None,
+    window_chars: Annotated[
+        int,
+        Field(description="Characters to return for a raw entry (default 20,000); 0 returns the whole entry."),
+    ] = DEFAULT_WINDOW_CHARS,
+) -> str:
+    """
+    Opens one raw diary entry or summary by the id returned by search_diary.
+
+    WHEN TO USE: after search_diary, to read only the entries whose snippet, date and role look
+    relevant. Prefer open_entry to get_raw_entry for a single message, because a whole day can be
+    huge. User messages can hold pasted text; check before quoting them as the user's own words.
+
+    RETURNS: For a raw entry, JSON {id, level, date, time, role, source, source_file, text}. Long
+    entries are windowed (a '@position' suffix in id centres the window near the match; pass offset
+    to page through `previous`/`next`, or window_chars=0 for the full text). For a summary, the
+    same compact fields as get_summary.
+    """
+    try:
+        conn = _get_db()
+    except RuntimeError as exc:
+        return f"ERROR: {exc}"
+
+    result = open_item(conn, id, offset=offset, window_chars=window_chars)
+    if isinstance(result, str):
+        return result
+    return to_json(result)
 
 
 # @mcp.tool()  # TEMPORARILY DISABLED to prevent LLM confusion

@@ -17,7 +17,8 @@ summaries, then raw entries (the user's messages and an AI assistant's replies, 
 Pick the tool by question:
 - A period ("how was my March?") -> get_summary, starting one level above the question.
 - A person -> get_entity_profile(name).
-- "Did I ever mention X?" -> search_full_text(word), then read the dates it finds.
+- A topic, event, feeling or theme -> search_diary (hybrid by default, mode="meaning" for indirect themes), then open_entry(id) on the relevant hits.
+- Exact names, terms, or counting every mention ("did I ever mention X?") -> search_full_text(word), then read the dates it finds.
 - One specific day, or exact words -> get_summary("day"), then get_raw_entry(role="user").
 
 Rules:
@@ -71,6 +72,25 @@ Go one level deeper than this only if:
 To scan many periods cheaply: get_summary(level, dates, fields=["summary","key_events","scalar_metrics"]).
 Then read the interesting ones in full.
 
+--- SEARCHING THE DIARY ---
+
+Three search options, each for a different job:
+  search_full_text(word)        names, exact terms, "did I ever mention X", finding or counting every mention.
+  search_diary(query)           hybrid (default): most questions about a topic or an event.
+  search_diary(query, mode="meaning")  feelings, themes and things rarely named directly.
+
+Write search_diary queries like the diary itself (people, places, things, feelings), not as
+questions ("when did I ..."). Search returns the best matches, not every match. For open questions
+such as "situations where I felt sad", send several differently worded queries, raise limit to 30
+or more, and combine the results with day and week summaries. Use level="summaries" for periods
+and themes.
+
+Each hit has id, date, role (raw only), matched_by ("words", "meaning", or "both") and a short
+snippet. Read those first, then open only what looks relevant with open_entry(id). Prefer
+open_entry to get_raw_entry for a single message, because a whole day can be huge. User messages
+can hold pasted text, so check before quoting them as the user's own words. If a response has a
+warning (for example words-only fallback), do not treat missing hits as proof nothing happened.
+
 --- EXAMPLES ---
 
 "How was my February 2026?"
@@ -85,4 +105,10 @@ Then read the interesting ones in full.
 
 "When did I first write about running?"
   search_full_text("running"): results are oldest first. Try related words too.
+
+"When did I feel stuck at work?"
+  1. search_diary("stuck at work frustrated no progress", mode="meaning", limit=30)
+     and search_diary("work burnout tired of job", limit=30)
+  2. Scan snippet, date, role and matched_by; open the relevant hits with open_entry(id).
+  3. Check day or week summaries around the key dates with get_summary, then answer.
 """
