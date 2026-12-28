@@ -14,7 +14,8 @@ from diary_search.types import SUMMARY_LEVELS, CatalogItem
 
 # json_valid: one damaged summary must not make every search fail. It counts as having no text.
 _SUMMARY_TEXT = (
-    "CASE WHEN json_valid(data_json) THEN CAST(coalesce(json_extract(data_json, '$.summary'), '') AS TEXT) ELSE '' END"
+    "CASE WHEN json_valid(data_json) AND json_type(data_json, '$.summary') = 'text' "
+    "THEN json_extract(data_json, '$.summary') ELSE '' END"
 )
 
 

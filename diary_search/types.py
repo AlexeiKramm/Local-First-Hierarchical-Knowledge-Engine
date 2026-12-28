@@ -73,6 +73,10 @@ class VectorStoreError(SemanticSearchError):
     """The vector file could not be read or written, or another process holds it too long."""
 
 
+class VectorStoreBusyError(VectorStoreError):
+    """Another process or thread holds the vector file. The file itself is fine."""
+
+
 # ── Settings ─────────────────────────────────────────────────────────────────
 
 

@@ -75,9 +75,6 @@ def open_item(
         return _open_raw_entry(conn, base_id, position, offset, window_chars)
     except (DatabaseError, sqlite3.Error) as exc:
         return f"ERROR: Could not read entry '{base_id}': {exc}"
-    except (AttributeError, TypeError):
-        # get_summary found JSON, but not that of a summary.
-        return f"ERROR: The stored summary '{base_id}' is damaged. Other ids from search_diary still open."
 
 
 def _open_summary(conn: sqlite3.Connection, item_id: str) -> dict[str, Any] | str:
@@ -90,7 +87,11 @@ def _open_summary(conn: sqlite3.Connection, item_id: str) -> dict[str, Any] | st
             "or pass an id returned by search_diary."
         )
 
-    summary = get_summary(conn, level, period)
+    try:
+        summary = get_summary(conn, level, period)
+    except (AttributeError, TypeError):
+        # The row holds JSON, but not that of a summary.
+        return f"ERROR: The stored summary '{item_id}' is damaged. Other ids from search_diary still open."
     if summary is None:
         return (
             f"ERROR: Summary '{item_id}' not found. Pass an id returned by search_diary, "

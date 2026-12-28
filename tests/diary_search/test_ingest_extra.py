@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 
 import numpy as np
 import pytest
@@ -16,7 +17,7 @@ from diary_search import maintenance
 from diary_search.corpus import load_catalog
 from diary_search.settings import load_embedding_settings
 from diary_search.store import VectorStore
-from diary_search.types import EmbeddingSettings, StoredChunk, VectorStoreError
+from diary_search.types import EmbeddingSettings, StoredChunk, VectorStoreBusyError, VectorStoreError
 from tests.support.fake_llm import FakeLLM
 from tests.support.sample_files import write_samples
 from tests.support.search_fakes import FakeEmbeddingServer
@@ -141,7 +142,7 @@ def test_a_busy_rebuild_file_is_not_thrown_away_but_a_damaged_one_is(tmp_path, m
     staging.initialise(settings.fingerprint(), np.ones(4, dtype=np.float32) / 2.0)
 
     def busy(_self):
-        raise VectorStoreError("another process is using the vector file")
+        raise VectorStoreBusyError("another process is using the vector file")
 
     with monkeypatch.context() as patched:
         patched.setattr(VectorStore, "fingerprint", busy)
@@ -149,6 +150,33 @@ def test_a_busy_rebuild_file_is_not_thrown_away_but_a_damaged_one_is(tmp_path, m
             maintenance._prepare_rebuild_store(staging, settings)
     assert staging.fingerprint() == settings.fingerprint()
 
+    # While somebody else writes to it, it must not be put in place of the old file either.
+    target = VectorStore(tmp_path / "diary-vectors.db")
+    target.initialise(settings.fingerprint(), np.ones(4, dtype=np.float32) / 2.0)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with staging.locked(exclusive=True):
+            held.set()
+            release.wait(10)
+
+    other_writer = threading.Thread(target=hold)
+    other_writer.start()
+    held.wait(10)
+    try:
+        with pytest.raises(VectorStoreBusyError):
+            target.replace_with(staging)
+    finally:
+        release.set()
+        other_writer.join()
+
+    conn = sqlite3.connect(staging.path)
+    with conn:
+        conn.execute("UPDATE meta SET value = '[]' WHERE key = 'fingerprint'")
+    conn.close()
+    maintenance._prepare_rebuild_store(staging, settings)
+    assert not staging.path.exists()
     staging.path.write_bytes(b"this is not a database" * 100)
     maintenance._prepare_rebuild_store(staging, settings)
     assert not staging.path.exists()

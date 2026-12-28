@@ -29,6 +29,7 @@ from diary_search.types import (
     StoredChunk,
     VectorIndex,
     VectorSettingsMismatch,
+    VectorStoreBusyError,
     VectorStoreError,
 )
 
@@ -159,7 +160,7 @@ class VectorStore:
         deadline = time.monotonic() + self._lock_timeout_seconds
         thread_lock = _thread_lock_for(self._lock_path)
         if not thread_lock.acquire(timeout=self._lock_timeout_seconds):
-            raise VectorStoreError("another thread is using the vector file")
+            raise VectorStoreBusyError("another thread is using the vector file")
         try:
             if fcntl is None:
                 yield  # SQLite's own locks do the work, see _connect
@@ -194,7 +195,7 @@ class VectorStore:
                     raise VectorStoreError(f"cannot lock vector file: {type(exc).__name__}") from exc
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise VectorStoreError("another process is using the vector file")
+                raise VectorStoreBusyError("another process is using the vector file")
             time.sleep(min(_LOCK_POLL_SECONDS, remaining))
 
     def _connect(self) -> sqlite3.Connection:
@@ -630,7 +631,8 @@ class VectorStore:
             return
 
         try:
-            with self.locked(exclusive=True):
+            # Both locks: a second rebuild may still be writing to the other file.
+            with self.locked(exclusive=True), other.locked(exclusive=True):
                 if not other.path.exists():
                     raise VectorStoreError("replacement vector store does not exist")
                 self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -644,11 +646,11 @@ class VectorStore:
                         finally:
                             conn.close()
                 os.replace(other.path, self.path)
-                try:
-                    other._lock_path.unlink(missing_ok=True)
-                except OSError:
-                    logger.debug("the lock file of the replacement could not be removed")
         except VectorStoreError:
             raise
         except (sqlite3.Error, OSError) as exc:
             raise VectorStoreError(f"cannot replace vector store: {type(exc).__name__}") from exc
+        try:
+            other._lock_path.unlink(missing_ok=True)
+        except OSError:
+            logger.debug("the lock file of the replacement could not be removed")

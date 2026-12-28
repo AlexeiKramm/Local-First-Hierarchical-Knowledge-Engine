@@ -18,7 +18,13 @@ from diary_search.chunking import load_token_counter
 from diary_search.client import HttpEmbedder
 from diary_search.corpus import load_catalog
 from diary_search.store import VectorStore, vectors_path_for
-from diary_search.types import EmbeddingSettings, RefreshReport, SemanticSearchError, VectorStoreError
+from diary_search.types import (
+    EmbeddingSettings,
+    RefreshReport,
+    SemanticSearchError,
+    VectorStoreBusyError,
+    VectorStoreError,
+)
 from diary_search.updater import refresh_vectors
 from mcp_server.db import get_db_connection
 
@@ -58,11 +64,10 @@ def _prepare_rebuild_store(staging_store: VectorStore, settings: EmbeddingSettin
 
     try:
         stored_fp = staging_store.fingerprint()
-    except VectorStoreError as exc:
-        # Start over only if the file is damaged. If it is merely busy, another rebuild is at work in it.
-        if type(exc.__cause__) is not sqlite3.DatabaseError:
-            raise
-        stored_fp = None
+    except VectorStoreBusyError:
+        raise  # another rebuild is at work in it
+    except VectorStoreError:
+        stored_fp = None  # damaged, so start over
 
     if stored_fp is not None and stored_fp == settings.fingerprint():
         return
