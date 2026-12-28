@@ -23,6 +23,7 @@ from diary_search.types import (
     MAX_LIMIT,
     ROLE_FILTERS,
     SEARCH_MODES,
+    VECTORS_FILE_NAME,
     EmbeddingSettings,
     SearchRequest,
 )
@@ -31,14 +32,14 @@ from mcp_server.auth import BearerAuthMiddleware, MissingPasswordError, resolve_
 from mcp_server.db import (
     DatabaseError,
     get_db_connection,
+    get_entity_profile as db_get_entity_profile,
     get_raw_entries_by_date,
+    get_summary as db_get_summary,
     list_entity_profiles,
     list_raw_dates,
+    list_summaries as db_list_summaries,
     list_week_ends,
 )
-from mcp_server.db import get_entity_profile as db_get_entity_profile
-from mcp_server.db import get_summary as db_get_summary
-from mcp_server.db import list_summaries as db_list_summaries
 from mcp_server.periods import (
     get_closest_files,  # noqa: F401  (still importable from here, as before)
     missing_period_hint,
@@ -116,7 +117,7 @@ def _get_search_service() -> SearchService:
     if _search_service is not None:
         return _search_service
 
-    vectors_path = Path(_DB_PATH).resolve().with_name("diary-vectors.db")
+    vectors_path = Path(_DB_PATH).resolve().with_name(VECTORS_FILE_NAME)
     problem: str | None = None
     try:
         settings = load_embedding_settings(CONFIG_FILE, ENV_FILE, os.environ)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import sys
+import time
 from dataclasses import replace
 
 import numpy as np
@@ -203,6 +205,18 @@ def test_the_answer_format_of_llama_cpp_itself_is_understood(server):
     server.replies = [json.dumps(two_vectors).encode()]
     with pytest.raises(EmbeddingBackendError):
         embedder.embed_query("x")
+
+
+def test_a_server_that_hangs_is_asked_only_once():
+    """Repeating a request that ran into the time limit would multiply the wait."""
+    with socket.socket() as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.listen()
+        settings = replace(SETTINGS, api_base=f"http://127.0.0.1:{silent.getsockname()[1]}")
+        started = time.monotonic()
+        with pytest.raises(EmbeddingBackendError, match="in time"):
+            HttpEmbedder(settings, timeout_seconds=0.6, retries=5, retry_wait_seconds=0.0).embed_query("x")
+        assert time.monotonic() - started < 1.5
 
 
 def test_rate_limit_429_is_retried(server):

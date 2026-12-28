@@ -199,8 +199,8 @@ class HttpEmbedder:
             try:
                 status, raw = self._send_once(body)
             except TimeoutError:
-                last_message = "embedding server request timed out"
-                logger.warning("embedding request timed out (attempt %d/%d)", attempt + 1, self._retries + 1)
+                # Not repeated: the wait was long already, and a search needs its answer.
+                raise EmbeddingBackendError("embedding server did not answer in time") from None
             except (http.client.HTTPException, OSError):
                 last_message = "embedding server connection error"
                 logger.warning("embedding connection error (attempt %d/%d)", attempt + 1, self._retries + 1)

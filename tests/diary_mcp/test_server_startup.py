@@ -175,7 +175,7 @@ def test_http_mode_serves_only_clients_with_the_password(database: Path, tmp_pat
 
     assert (refused.status_code, wrong.status_code) == (401, 401)
     assert refused.headers["www-authenticate"] == "Bearer"
-    assert tool_count == 8
+    assert tool_count == 10
     assert "A calm synthetic year." in text
     assert PASSWORD not in log_path.read_text(encoding="utf-8")
 
@@ -192,5 +192,5 @@ def test_stdio_mode_serves_the_configured_database(database: Path, tmp_path: Pat
             return await read_year(session)
 
     tool_count, text = asyncio.run(asyncio.wait_for(run(), timeout=60))
-    assert tool_count == 8
+    assert tool_count == 10
     assert "A calm synthetic year." in text

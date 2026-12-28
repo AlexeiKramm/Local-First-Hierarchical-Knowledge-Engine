@@ -76,7 +76,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         report = maintenance.update_vectors(args.db, settings, ROOT, log=print, rebuild=args.rebuild)
         print(f"Vectors updated: {maintenance.format_refresh_report(report)}")
-        return 0
+        return 1 if report.refused else 0
     except (SemanticSearchError, ValueError) as exc:
         print(f"Error: {exc}")
         return 1

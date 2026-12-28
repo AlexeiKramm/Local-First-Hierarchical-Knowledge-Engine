@@ -106,6 +106,32 @@ def test_replace_with_swaps_atomically_and_cleans_staging(tmp_path):
     assert not (tmp_path / "diary-vectors.db.rebuild.lock").exists()
 
 
+def test_a_swap_after_a_crash_does_not_apply_the_old_journal_to_the_new_file(tmp_path):
+    settings = EmbeddingSettings(dimensions=4)
+    probe = np.ones(4, dtype=np.float32) / 2.0
+    target, staging = VectorStore(tmp_path / "diary-vectors.db"), VectorStore(tmp_path / "diary-vectors.db.rebuild")
+    for store, name in ((target, "old"), (staging, "new")):
+        store.initialise(settings.fingerprint(), probe)
+        store.add_vectors({name: probe})
+        store.publish([(name, "key", [StoredChunk(0, 0, 5, name)])])
+
+    # Take a snapshot in the middle of a write, as a killed process would leave it.
+    conn = sqlite3.connect(target.path, isolation_level=None)
+    conn.execute("PRAGMA cache_size = 1")
+    conn.execute("BEGIN")
+    conn.execute("DELETE FROM document")
+    conn.executemany("INSERT INTO vector VALUES (?, ?)", [(f"x{n}", b"0" * 5000) for n in range(200)])
+    half_written, journal = target.path.read_bytes(), (tmp_path / "diary-vectors.db-journal").read_bytes()
+    conn.execute("ROLLBACK")
+    conn.close()
+    target.path.write_bytes(half_written)
+    (tmp_path / "diary-vectors.db-journal").write_bytes(journal)
+
+    target.replace_with(staging)
+    assert target.load(settings.fingerprint()).doc_ids == ["new"]
+    assert not (tmp_path / "diary-vectors.db-journal").exists()
+
+
 def test_replace_with_missing_source_and_self_noop(tmp_path):
     target = VectorStore(tmp_path / "diary-vectors.db")
     missing = VectorStore(tmp_path / "missing.db")

@@ -183,7 +183,8 @@ def refresh_vectors(
             chunks_reused=chunks_reused,
         )
 
-    _emit(log, f"Embedding {unique_missing} chunks across {len(to_embed_docs)} documents.")
+    _emit(log, f"Embedding {unique_missing} chunks across {len(to_embed_docs)} documents. "
+               "It is safe to interrupt; the next run continues.")
     _verify_probe(store, settings, fingerprint, stored_fp, embedder)
     stored_fp = fingerprint
 

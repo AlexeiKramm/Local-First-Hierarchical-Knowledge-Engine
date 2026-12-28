@@ -24,7 +24,13 @@ from typing import Any
 
 import numpy as np
 
-from diary_search.types import StoredChunk, VectorIndex, VectorSettingsMismatch, VectorStoreError
+from diary_search.types import (
+    VECTORS_FILE_NAME,
+    StoredChunk,
+    VectorIndex,
+    VectorSettingsMismatch,
+    VectorStoreError,
+)
 
 try:
     import fcntl
@@ -84,7 +90,7 @@ def vectors_path_for(db_path: Path | str) -> Path:
     Returns:
         Path to ``diary-vectors.db`` in the same directory as the real database file.
     """
-    return Path(db_path).resolve().with_name("diary-vectors.db")
+    return Path(db_path).resolve().with_name(VECTORS_FILE_NAME)
 
 
 def _fingerprint_diff(stored: Mapping[str, Any], expected: Mapping[str, Any]) -> list[str]:
@@ -628,8 +634,14 @@ class VectorStore:
                 if not other.path.exists():
                     raise VectorStoreError("replacement vector store does not exist")
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                # Drop any stale rollback journal belonging to the old file before swapping.
-                self._journal_path.unlink(missing_ok=True)
+                if self._journal_path.exists():
+                    # A writer died. Let SQLite restore the old file, which also removes the journal;
+                    # it would otherwise be applied to the new file.
+                    conn = self._connect()
+                    try:
+                        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                    finally:
+                        conn.close()
                 os.replace(other.path, self.path)
                 for extra in (other._journal_path, other._lock_path):
                     try:
@@ -638,5 +650,5 @@ class VectorStore:
                         pass
         except VectorStoreError:
             raise
-        except OSError as exc:
+        except (sqlite3.Error, OSError) as exc:
             raise VectorStoreError(f"cannot replace vector store: {type(exc).__name__}") from exc

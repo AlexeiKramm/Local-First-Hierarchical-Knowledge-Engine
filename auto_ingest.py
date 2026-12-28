@@ -56,8 +56,8 @@ from diary_ingestor.assembler import Assembler  # noqa: E402
 from diary_ingestor.llm_client import LLMClient as IngestorLLMClient  # noqa: E402
 from diary_ingestor.parsers import gemini_parser, old_diary_parser, owui_parser  # noqa: E402
 from diary_ingestor.progress_store import ProgressStore  # noqa: E402
-from diary_search.settings import load_embedding_settings
-from diary_search.types import SemanticSearchError
+from diary_search.settings import load_embedding_settings  # noqa: E402
+from diary_search.types import SemanticSearchError  # noqa: E402
 from mcp_server.db import DatabaseError, get_db_connection, init_db  # noqa: E402
 
 # ── Paths (set_data_dir changes them together) ─────────────────────────────

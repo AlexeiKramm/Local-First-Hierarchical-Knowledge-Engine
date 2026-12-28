@@ -25,6 +25,7 @@ LEVEL_FILTERS = ("raw", "summaries", *SUMMARY_LEVELS)
 ROLE_FILTERS = ("both", "user", "assistant")
 SEARCH_MODES = ("hybrid", "meaning")
 DEFAULT_LIMIT = 10
+VECTORS_FILE_NAME = "diary-vectors.db"  # beside the diary database
 MAX_LIMIT = 100
 SNIPPET_MAX_CHARS = 300
 
