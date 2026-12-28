@@ -19,7 +19,7 @@ from tests.support.sample_files import ACTIVITY, CHAT, TEXT_DIARY, gemini_export
 def run(tmp_path, monkeypatch):
     """Return a function that runs the command on synthetic files in a fresh folder."""
     for name in list(os.environ):
-        if name.startswith(("INGESTOR_", "ANALYZER_", "OPENROUTER_", "LLM_", "DIARY_")):
+        if name.startswith(("INGESTOR_", "ANALYZER_", "OPENROUTER_", "LLM_", "DIARY_", "EMBEDDING_")):
             monkeypatch.delenv(name)
     for name in ("RAW_DATA", "CACHE_DIR", "MERGED_JSON", "DIARY_DB"):
         monkeypatch.setattr(auto_ingest, name, getattr(auto_ingest, name))

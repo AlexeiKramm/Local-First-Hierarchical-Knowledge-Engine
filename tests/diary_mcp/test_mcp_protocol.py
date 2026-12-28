@@ -41,6 +41,9 @@ ORIGINAL_REQUIRED = {
     "list_summary_files": ["level"], "get_raw_entry": ["target_dates"], "search_full_text": ["query"],
 }
 
+# Added later, so no older configuration depends on their details.
+NEW_TOOLS = {"search_diary", "open_entry"}
+
 
 @pytest.fixture(autouse=True)
 def diary(monkeypatch: pytest.MonkeyPatch) -> sqlite3.Connection:
@@ -71,8 +74,9 @@ def call(name: str, arguments: dict[str, Any]) -> Any:
 
 def test_tools_keep_their_names_required_arguments_and_defaults() -> None:
     tools = {tool.name: tool.inputSchema for tool in with_client(lambda s: s.list_tools()).tools}
-    assert set(tools) == set(ORIGINAL_DEFAULTS)
-    for name, schema in tools.items():
+    assert set(tools) == set(ORIGINAL_DEFAULTS) | NEW_TOOLS
+    for name in ORIGINAL_DEFAULTS:
+        schema = tools[name]
         assert schema.get("required", []) == ORIGINAL_REQUIRED.get(name, [])
         for parameter, default in ORIGINAL_DEFAULTS[name].items():
             assert schema["properties"][parameter]["default"] == default
