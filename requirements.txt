@@ -4,6 +4,10 @@ uvicorn>=0.30.0
 python-dotenv>=1.0.0
 beautifulsoup4>=4.12.0
 
+# Search by Meaning (Optional; word search works without these)
+numpy>=2.0  # cosine similarity over stored chunk vectors
+tokenizers>=0.22,<1  # counts tokens and character offsets when chunking; 1.x removed offsets
+
 # GUI & Visualization (Optional)
 matplotlib>=3.8.0
 tkcalendar>=1.6.0

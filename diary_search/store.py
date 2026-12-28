@@ -610,3 +610,33 @@ class VectorStore:
             raise
         except (sqlite3.Error, OSError) as exc:
             raise VectorStoreError(f"cannot remove documents from vector store: {type(exc).__name__}") from exc
+
+    def replace_with(self, other: VectorStore) -> None:
+        """Replace this store's file with ``other``'s file under this store's exclusive lock.
+
+        Args:
+            other: Completed replacement store (typically a staging file beside this store).
+
+        Raises:
+            VectorStoreError: If ``other``'s file does not exist or cannot replace this file.
+        """
+        if self.path.resolve() == other.path.resolve():
+            return
+
+        try:
+            with self.locked(exclusive=True):
+                if not other.path.exists():
+                    raise VectorStoreError("replacement vector store does not exist")
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                # Drop any stale rollback journal belonging to the old file before swapping.
+                self._journal_path.unlink(missing_ok=True)
+                os.replace(other.path, self.path)
+                for extra in (other._journal_path, other._lock_path):
+                    try:
+                        extra.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except VectorStoreError:
+            raise
+        except OSError as exc:
+            raise VectorStoreError(f"cannot replace vector store: {type(exc).__name__}") from exc
