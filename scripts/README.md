@@ -40,6 +40,8 @@ stderr with exit code 2.
 | Tool | Example arguments |
 |---|---|
 | `get_diary_architecture_help` | none. Returns the reading guide: how deep to go per question type, and what each field means |
+| `search_diary` | `{"query": "felt stuck at work", "mode": "hybrid", "level": "raw", "limit": 20}` (`mode`: `hybrid` or `meaning`; `level`: `raw`, `summaries`, `day`, `week`, `month`, `year`; `role`: `both`, `user`, `assistant`) |
+| `open_entry` | `{"id": "<id from search_diary>"}` (optional `offset` and `window_chars`, default 20,000; 0 returns the whole entry) |
 | `search_full_text` | `{"query": "burnout", "scope": "user", "context_chars": 300, "date_from": "2026-01-01", "limit": 50}` |
 | `list_summary_files` | `{"level": "month"}` (level: `day`, `week`, `month`, `year`) |
 | `get_summary` | `{"level": "month", "target_dates": ["2026-02", "2026-03"], "fields": ["summary", "key_events"]}` (`fields` is optional) |
@@ -65,45 +67,26 @@ print(s.search_full_text(query="burnout", scope="user"))
 
 ## Workflow for "when did I reflect on X?"
 
-1. **Search one word at a time.** `scope: "user"` matches the query as one exact
-   phrase, and the other scopes match entries with *any* of its words. Search the
-   distinctive word ("marathon" rather than "marathon training"), and try synonyms or
-   related words as separate searches.
-2. **Run two scopes.** `scope: "user"` finds his own messages. A second search
-   with `scope: "summaries"` catches days where the theme only shows up in a
-   summary. Merge the dates. If the result has an `index_warning`, the search index
-   is out of date and the listed entries are missing from every scope except `user`.
-   Every `auto_ingest.py` run brings it up to date. To rebuild it without such a run, use
-   this from the project root (it writes to the database):
-   ```bash
-   $PY -c "from mcp_server.db import *; rebuild_fts_index(get_db_connection('data/diary.db'))"
-   ```
-   This takes seconds on a local disk but can take many minutes on a network share. For
-   a database on a share, stop anything that uses it, keep a backup, rebuild a local
-   copy, and copy the result back.
-3. **Use `total_hits` to count.** It counts all matches, whatever the `limit`.
-   `"limit": 0` returns only the count. For more than 50 results, raise `limit` or
-   page with `offset`.
-4. **Read raw days into a file, not into your context.** A single raw day can be
-   200 KB or more, because many days are full chat exports. Redirect the output
-   and pull out only the passages around the match:
+1. **Choose the right search tool.**
+   - Use `search_diary` (`mode: "hybrid"`, the default) for most topics and events, or `mode: "meaning"` for feelings and themes that are rarely named directly. Write the query like the diary itself (people, places, things, feelings), not as a question. For open questions, run several differently worded queries with `limit: 30` or higher, and check `level: "summaries"` too, because `search_diary` returns the best matches, not every match.
+   - Use `search_full_text` for names, exact terms, "did I ever mention X", or counting every mention. Search one distinctive word at a time: `scope: "user"` matches the query as one exact phrase, and the other scopes match entries with *any* of its words. Run both `scope: "user"` and `scope: "summaries"`, and merge the dates.
+   - If a result has an `index_warning`, the search index is out of date and the listed entries are missing from indexed word searches (every scope except `search_full_text` with `scope: "user"`). Every `auto_ingest.py` run brings it up to date. To rebuild it without such a run, use this from the project root (it writes to the database):
+     ```bash
+     $PY -c "from mcp_server.db import *; rebuild_fts_index(get_db_connection('data/diary.db'))"
+     ```
+     This takes seconds on a local disk but can take many minutes on a network share. For a database on a share, stop anything that uses it, keep a backup, rebuild a local copy, and copy the result back.
+2. **Use `total_hits` in `search_full_text` to count.** It counts all matches, whatever the `limit`. `"limit": 0` returns only the count. For more than 50 results, raise `limit` or page with `offset`.
+3. **Open single hits with `open_entry`.** For candidates from `search_diary`, read `snippet`, `date`, `role` and `matched_by` first, then open only what looks relevant with `open_entry({"id": "<id>"})`. Long entries carry an `@position` suffix so `open_entry` centres a 20,000-character window around the match, and returns `previous`/`next` offsets to read more. Prefer `open_entry` to `get_raw_entry` for a single message, because a whole day can be huge.
+4. **Read raw days into a file, not into your context.** When you do need a full day with `get_raw_entry`, a single raw day can be 200 KB or more, because many days are full chat exports. Redirect the output and pull out only the passages around the match:
    ```bash
    $PY scripts/diary_cli.py get_raw_entry '{"target_dates": ["2026-02-15"]}' > day.json
    grep -o '.\{600\}marathon.\{600\}' day.json
    ```
-   `"role": "user"` leaves out the AI replies, which are usually most of the text.
-   For the background of a day, `get_summary` at level `day` is much smaller than
-   the raw entry.
-5. **Check whose words a match is.** `scope: "user"` filters out AI replies, but
-   the user's messages often contain **pasted** text: earlier AI answers, custom
-   prompts, and AI-written weekly summaries. Before you quote a match as his
-   reflection, read the surrounding raw text and label each quote as his own
-   words, pasted text, or an AI summary.
-6. **Report with dates.** For each date, give the context, a short quote of his
-   own words, and any insight he reached. Then list the patterns across dates.
+   `"role": "user"` leaves out the AI replies, which are usually most of the text. For the background of a day, `get_summary` at level `day` is much smaller than the raw entry.
+5. **Check whose words a match is.** `scope: "user"` or `role: "user"` filters out AI replies, but the user's messages often contain **pasted** text: earlier AI answers, custom prompts, and AI-written weekly summaries. Before you quote a match as the user's reflection, read the surrounding raw text and label each quote as their own words, pasted text, or an AI summary.
+6. **Report with dates.** For each date, give the context, a short quote of the user's own words, and any insight reached. Then list the patterns across dates.
 
-A cheap model handles steps 4–6 well. Run them in a sub-agent and keep the
-results in a file rather than pulling full raw days into an expensive context.
+A cheap model handles steps 3 to 6 well. Run them in a sub-agent and keep the results in a file rather than pulling full raw days into an expensive context.
 
 ## Running as a real MCP server
 

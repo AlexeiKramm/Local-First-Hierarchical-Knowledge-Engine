@@ -13,7 +13,7 @@ The standard approach for querying large text archives is vector-based Retrieval
 - **Loss of Timeline Continuity:** Vector embeddings lack chronological order. The model receives disconnected snippets without the surrounding weeks or months needed to understand cause and effect.
 - **Context Window Overflow:** Dumping dozens of raw daily notes to cover a multi-month period quickly saturates the context window of local LLMs running on consumer GPUs.
 
-To solve this, I engineered a 4-tier hierarchical summarization pipeline (Day → Week → Month → Year) exposed through a local Model Context Protocol (MCP) server. This provides local agents with tools for structured top-down navigation: an agent can scan annual overviews, isolate relevant weeks, probe the days surrounding candidate dates, and extract targeted 1-sentence keyword snippets without filling up the context window.
+To solve this, I engineered a 4-tier hierarchical summarization pipeline (Day → Week → Month → Year) exposed through a local Model Context Protocol (MCP) server. Summaries remain the main route for navigating periods and timelines: an agent can scan annual overviews, isolate relevant weeks, probe the days surrounding candidate dates, and extract targeted keyword snippets without filling up the context window. Alongside the summary hierarchy, optional hybrid search (`search_diary`, combining SQLite FTS5 word search with local embedding vectors) gives agents an additional way in for topics, feelings and events that are phrased differently from the query.
 
 **Core System Architecture:**
 - **Heterogeneous Multi-Source Ingestion:** Ingests and normalizes monolithic 40MB HTML exports, JSON conversation logs, and unformatted plaintext notes into a SQLite database with FTS5 indexing, using a compact local SLM (Qwen 3.5 4B) to categorize HTML dialogue pairs and extract structured daily records from unstructured text.
@@ -21,7 +21,7 @@ To solve this, I engineered a 4-tier hierarchical summarization pipeline (Day �
 - **Top-Down Agent Traversal:** Equips local agents with retrieval tools (multi-level summary reading, adjacent date inspection, bounded keyword search) and structured instructions to navigate from annual overviews down to specific days, pulling raw text only when target dates are confirmed.
 - **Harness-Agnostic MCP Integration:** Exposes data and retrieval tools as a local Model Context Protocol (MCP) server, allowing the knowledge engine to plug directly into any existing or future agent frontend (OpenCode, OpenWebUI, Hermes Agent, Claude Desktop) without modifying backend code.
 
-**Outcome:** The system enables local LLMs to navigate and query 6+ years of personal history on consumer hardware (NVIDIA RTX 3070 / RTX 4090 via `llama.cpp` / `vLLM`) with zero private data leakage, covered by **489 automated tests** that run in **about 10 seconds**.
+**Outcome:** The system enables local LLMs to navigate and query 6+ years of personal history on consumer hardware (NVIDIA RTX 3070 / RTX 4090 via `llama.cpp` / `vLLM`) with zero private data leakage, covered by **over 700 automated tests**.
 
 ---
 
@@ -50,10 +50,11 @@ flowchart TD
         D & L1 & L2 & L3 & L4 --> MCP["Model Context Protocol Server<br/>(FastMCP: stdio / HTTP)"]
         
         MCP --> T1["get_summary<br/>(Hierarchical Reading)"]
-        MCP --> T2["search_full_text<br/>(Bounded Excerpts)"]
-        MCP --> T3["get_raw_entry<br/>(Targeted Ground Truth)"]
-        MCP --> T4["list_entities<br/>(Entity Profiles)"]
-        MCP --> T5["get_diary_architecture_help<br/>(Navigation Manual)"]
+        MCP --> T2["search_diary & open_entry<br/>(Hybrid Search & Windowed Read)"]
+        MCP --> T3["search_full_text<br/>(Bounded Excerpts)"]
+        MCP --> T4["get_raw_entry<br/>(Targeted Ground Truth)"]
+        MCP --> T5["list_entities<br/>(Entity Profiles)"]
+        MCP --> T6["get_diary_architecture_help<br/>(Navigation Manual)"]
     end
 
     subgraph Harnesses["4. Connected Agent Harnesses"]
@@ -143,7 +144,8 @@ Result: Synthesizes an accurate comparative report with zero cross-year confusio
 ```
 
 - **Top-Down Temporal Navigation:** Equips the agent with tools to navigate chronologically from macro to micro. By evaluating Annual and Monthly overviews first, the agent narrows a 6-year search space down to specific calendar weeks in 2 tool calls before reading raw notes.
-- **Bounded Search Excerpts:** Instead of dumping multi-kilobyte records upon a keyword match, the search tool returns only the match and a fixed number of characters on each side (150 by default). It also reports the true number of hits and how they spread over the years, so the agent can narrow the search. This provides sufficient context to verify relevance without polluting the prompt.
+- **Hybrid and Meaning Search (`search_diary` & `open_entry`):** Combines SQLite FTS5 word search with exact cosine search over local embedding vectors, merged by reciprocal rank fusion. `search_diary` defaults to `hybrid` mode for topics and events, and also supports `mode="meaning"` for feelings, themes and indirect phrasing. Results carry short snippets and ids; `open_entry(id)` opens a single entry or summary, centering long messages around the match with paging instead of dumping an entire day.
+- **Bounded Search Excerpts:** Instead of dumping multi-kilobyte records upon a keyword match, `search_full_text` returns only the match and a fixed number of characters on each side (150 by default). It also reports the true number of hits and how they spread over the years, so the agent can narrow the search. This provides sufficient context to verify relevance without polluting the prompt.
 - **Temporal Neighborhood Probing:** When an agent inspects a candidate date, the listing and search tools accept a date range for probing the adjacent days (e.g. ±3 days) to capture local continuity without pulling full multi-month logs.
 - **Longitudinal Entity Tracking:** Exposes pre-indexed entity profiles (collaborators, recurring projects) across multi-year spans, allowing direct retrieval of subject-specific timelines without full database scans.
 - **Token-Bounded Responses:** Reading tools stop at about 90,000 characters (roughly 20k tokens) by default. A shortened response says what is missing and which call returns it, so nothing is dropped silently. A request for a date that does not exist returns the nearest available ones, so agents need not list every date up front.
@@ -162,6 +164,8 @@ Coupling knowledge storage directly to a specific user interface or proprietary 
 [ Web: OpenWebUI / Network   ] ──( HTTP )──► [ FastMCP Server :8008 ] ──► [ Local Storage ]
                                              │
                                              ├─ get_summary()        (Hierarchical Reading)
+                                             ├─ search_diary()       (Hybrid / Meaning Search)
+                                             ├─ open_entry()         (Windowed Entry Lookup)
                                              ├─ search_full_text()   (Bounded Excerpts)
                                              ├─ get_raw_entry()      (Ground Truth Lookup)
                                              └─ list_entities()      (Longitudinal Profiles)
@@ -249,13 +253,40 @@ The run also brings the full-text index up to date, writing only what changed, b
 
 `python tools/measure_pipeline.py` measures calls and prompt sizes with a fake model, offline.
 
-### 4. Verification
-Execute the 489-test automated suite covering ETL parsers, the summary pipeline, database migrations, FTS5 tokenization, and FastMCP schemas:
+### 4. Optional: Hybrid Search Setup (Embeddings)
+
+Hybrid search (`search_diary`) combines SQLite FTS5 word search with local embedding vectors. Summaries and all older tools work without it.
+
+1. **Embedding server and model:**
+   Download the GGUF model from `https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF` and run `llama.cpp` with last-token pooling enabled:
+   ```bash
+   llama-server -m Qwen3-Embedding-0.6B-Q8_0.gguf --embedding --pooling last --port 8080
+   ```
+2. **Tokenizer file:**
+   Download `https://huggingface.co/Qwen/Qwen3-Embedding-0.6B/resolve/main/tokenizer.json` and save it at `data/models/qwen3-embedding-0.6b-tokenizer.json` (or set `tokenizer_file` / `EMBEDDING_TOKENIZER_FILE` to where you saved it). The tokenizer is only needed when building or updating vectors, not when serving searches.
+3. **Configuration:**
+   Add an `"embedding"` section to `config/ingest_config.json`, or set environment variables (in `.env` or the process environment, which take priority over the JSON file):
+   - `EMBEDDING_API_BASE` (`api_base` in JSON): the base URL before `/embeddings`, for example `http://localhost:8080/v1`. Leave empty to disable vector search.
+   - `EMBEDDING_MODEL` (`model` in JSON): model name expected by the server (default `Qwen3-Embedding-0.6B-Q8`).
+   - `EMBEDDING_API_KEY` (`api_key` in JSON): optional Bearer token.
+   - `EMBEDDING_TOKENIZER_FILE` (`tokenizer_file` in JSON): path to `tokenizer.json` (relative paths count from the project root).
+4. **Building and updating vectors:**
+   Run the catch-up command to embed all entries and summaries (and update them incrementally on later runs):
+   ```bash
+   python tools/update_vectors.py --db data/diary.db
+   ```
+5. **Vector file and locking:**
+   Vectors are stored in `diary-vectors.db` beside the resolved diary database file (no entry text is written to it). A companion lock file, `diary-vectors.db.lock`, coordinates readers and writers across processes and works on SMB/CIFS shares.
+6. **Without an embedding server:**
+   If no server is configured, the server is off, or no vectors exist yet, everything continues to work. `search_diary` falls back to word search and includes a `warning` explaining that only words were searched and why.
+
+### 5. Verification
+Execute the automated test suite covering ETL parsers, the summary pipeline, database migrations, FTS5 tokenization, hybrid vector search, and FastMCP schemas:
 ```bash
 pytest
 ```
 
-### 5. Connecting to Agent Harnesses
+### 6. Connecting to Agent Harnesses
 
 The knowledge engine connects to any MCP-compliant frontend (Claude Desktop, OpenWebUI, OpenCode, Hermes Agent) using your harness's standard MCP addition flow:
 
