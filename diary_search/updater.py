@@ -21,6 +21,7 @@ from diary_search.corpus import load_catalog, load_text
 from diary_search.store import VectorStore
 from diary_search.types import (
     CatalogItem,
+    Chunk,
     Embedder,
     EmbeddingBackendError,
     EmbeddingSettings,
@@ -123,6 +124,10 @@ def refresh_vectors(
     catalog_by_id = {item.id: item for item in catalog}
     existing_keys = store.content_keys() if stored_fp is not None else {}
 
+    if existing_keys and not catalog:
+        # An interrupted ingest can leave an empty database behind. Embedding years of entries again takes hours.
+        raise VectorStoreError("the diary is empty although vectors exist, so they were left alone")
+
     removed_ids = [
         doc_id
         for doc_id, content_key in existing_keys.items()
@@ -202,7 +207,7 @@ def refresh_vectors(
             continue
         header = date_header(item.date)
 
-        doc_refused = False
+        doc_skipped = False
         doc_reused = 0
         chunk_pos = 0
 
@@ -213,10 +218,15 @@ def refresh_vectors(
                 chunk_pos += 1
                 if sc.text_hash in known_hashes:
                     doc_reused += 1
-                else:
-                    batch.append((sc.text_hash, header + text[sc.start : sc.end]))
+                    continue
+                chunk = Chunk(sc.index, sc.start, sc.end, header + text[sc.start : sc.end])
+                if chunk.text_hash != sc.text_hash:
+                    # Another program changed the summary meanwhile. The next run sees its new text.
+                    doc_skipped = True
+                    break
+                batch.append((sc.text_hash, chunk.text))
 
-            if not batch:
+            if doc_skipped or not batch:
                 break
 
             try:
@@ -224,7 +234,7 @@ def refresh_vectors(
             except TextRefusedError:
                 consecutive_refusals += 1
                 refused += 1
-                doc_refused = True
+                doc_skipped = True
                 if consecutive_refusals >= _MAX_CONSECUTIVE_REFUSALS:
                     raise EmbeddingBackendError(
                         f"embedding server refused {_MAX_CONSECUTIVE_REFUSALS} consecutive requests"
@@ -245,7 +255,7 @@ def refresh_vectors(
                 )
                 last_log_time = now
 
-        if not doc_refused:
+        if not doc_skipped:
             store.publish([(item.id, item.content_key, stored_chunks)])
             added += 1
             chunks_reused += doc_reused

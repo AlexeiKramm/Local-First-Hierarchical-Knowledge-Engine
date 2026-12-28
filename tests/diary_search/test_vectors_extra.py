@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
 
+from diary_core.schema import SummaryUnit
 from diary_search.store import VectorStore
 from diary_search.types import EmbeddingBackendError, StoredChunk, VectorStoreError
 from diary_search.updater import refresh_vectors
+from mcp_server.db import upsert_summary
 from tests.support.search_fakes import (
     DIMENSIONS,
     SETTINGS,
@@ -212,3 +216,61 @@ def test_periodic_progress_logging_has_only_counts(tmp_path, monkeypatch):
                 assert forbidden not in line
     finally:
         conn.close()
+
+
+def test_an_empty_diary_does_not_wipe_the_vectors(tmp_path):
+    """An ingest that died early leaves an empty database; years of vectors must survive it."""
+    conn, _ = make_diary(tmp_path / "diary.db")
+    try:
+        store = VectorStore(tmp_path / "diary-vectors.db")
+        refresh_vectors(conn, store, SETTINGS, FakeEmbedder(), WordCounter())
+        revision = store.revision()
+        with conn:
+            conn.execute("DELETE FROM raw_entry")
+            conn.execute("DELETE FROM summary")
+        with pytest.raises(VectorStoreError, match="empty"):
+            refresh_vectors(conn, store, SETTINGS, FakeEmbedder(), WordCounter())
+        assert store.revision() == revision
+    finally:
+        conn.close()
+
+
+def test_a_summary_rewritten_during_the_update_is_left_for_the_next_one(tmp_path):
+    """Text that changed after it was chunked must not be stored under the old hash."""
+    conn, _ = make_diary(tmp_path / "diary.db")
+
+    class Meddling(FakeEmbedder):
+        """Rewrites a summary while the first request is under way."""
+
+        def embed_documents(self, texts: list[str]) -> np.ndarray:
+            if not self.sent:
+                upsert_summary(conn, SummaryUnit("day", "2024-05-01", "2024-05-01", summary="Rewritten."))
+            return super().embed_documents(texts)
+
+    try:
+        store = VectorStore(tmp_path / "diary-vectors.db")
+        refresh_vectors(conn, store, SETTINGS, Meddling(), WordCounter())
+        assert "day:2024-05-01" not in store.content_keys()
+        refresh_vectors(conn, store, SETTINGS, FakeEmbedder(), WordCounter())
+        assert "day:2024-05-01" in store.content_keys()
+    finally:
+        conn.close()
+
+
+def test_threads_of_one_process_respect_a_lock_held_elsewhere(tmp_path):
+    """Closing the lock file in one thread must not give up the lock another thread holds."""
+    store = VectorStore(tmp_path / "diary-vectors.db", lock_timeout_seconds=20)
+    code = (
+        "import fcntl, os, sys\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\n"
+        "try:\n    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); print('free')\n"
+        "except OSError:\n    print('held')\n"
+    )
+
+    def hold(_: int) -> str:
+        with store.locked(exclusive=True):
+            command = [sys.executable, "-c", code, f"{store.path}.lock"]
+            return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert set(pool.map(hold, range(24))) == {"held"}

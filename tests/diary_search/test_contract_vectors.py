@@ -17,7 +17,16 @@ from diary_search.store import VectorStore, vectors_path_for
 from diary_search.types import EmbeddingBackendError, StoredChunk, VectorSettingsMismatch, VectorStoreError
 from diary_search.updater import refresh_vectors
 from mcp_server.db import upsert_summary
-from tests.support.search_fakes import RAW, SETTINGS, SUMMARIES, FakeEmbedder, WordCounter, add_entry, fake_vector, make_diary
+from tests.support.search_fakes import (
+    RAW,
+    SETTINGS,
+    SUMMARIES,
+    FakeEmbedder,
+    WordCounter,
+    add_entry,
+    fake_vector,
+    make_diary,
+)
 
 TOTAL = len(RAW) + len(SUMMARIES)
 FINGERPRINT = SETTINGS.fingerprint()

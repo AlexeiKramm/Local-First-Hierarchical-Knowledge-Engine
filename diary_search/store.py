@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -63,33 +63,16 @@ CREATE TABLE IF NOT EXISTS vector (
 """
 
 
-class _PathLockState:
-    """Per-process coordination for one lock file so threads never clobber fcntl locks."""
-
-    def __init__(self) -> None:
-        """Initialise an unlocked state."""
-        self.cond = threading.Condition()
-        self.exclusive_owner: int | None = None
-        self.exclusive_depth: int = 0
-        self.readers: dict[int, int] = {}
-        self.fd: int | None = None
-        self.os_mode: str | None = None
-        self.acquiring: bool = False
+# fcntl locks belong to the whole process, and closing any descriptor of the lock file gives them up.
+# So only one thread of this process at a time may have the lock file open.
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
 
-_LOCK_REGISTRY_GUARD = threading.Lock()
-_LOCK_REGISTRY: dict[Path, _PathLockState] = {}
-
-
-def _state_for(lock_path: Path) -> _PathLockState:
-    """Return the process-wide lock state for ``lock_path``."""
-    resolved = lock_path.resolve()
-    with _LOCK_REGISTRY_GUARD:
-        state = _LOCK_REGISTRY.get(resolved)
-        if state is None:
-            state = _PathLockState()
-            _LOCK_REGISTRY[resolved] = state
-        return state
+def _thread_lock_for(lock_path: Path) -> threading.Lock:
+    """Return this process's one lock for ``lock_path``."""
+    with _THREAD_LOCKS_GUARD:
+        return _THREAD_LOCKS.setdefault(lock_path.resolve(), threading.Lock())
 
 
 def vectors_path_for(db_path: Path | str) -> Path:
@@ -154,147 +137,59 @@ class VectorStore:
         self._lock_path = Path(f"{self.path}.lock")
         self._journal_path = Path(f"{self.path}-journal")
 
-    def locked(self, *, exclusive: bool) -> AbstractContextManager[None]:
-        """Acquire the shared or exclusive lock on the vector file.
+    @contextmanager
+    def locked(self, *, exclusive: bool) -> Iterator[None]:
+        """Hold the shared or exclusive lock on the vector file. Not re-entrant.
+
+        The lock vanishes with the process, so a crash never leaves the file locked.
 
         Args:
             exclusive: True for a writer lock, False for a reader lock.
-
-        Returns:
-            Context manager that releases the lock on exit.
 
         Raises:
             VectorStoreError: If the lock cannot be obtained within ``lock_timeout_seconds``
                 or an OS error occurs.
         """
-        return self._acquire_lock(exclusive=exclusive)
-
-    @contextmanager
-    def _acquire_lock(self, *, exclusive: bool) -> Iterator[None]:
-        """Coordinate thread and process locking around ``<path>.lock``."""
-        state = _state_for(self._lock_path)
-        tid = threading.get_ident()
-        deadline = time.monotonic() + max(0.0, self._lock_timeout_seconds)
-        reentered_exclusive = False
-        acquired_os_lock = False
-
-        with state.cond:
-            if state.exclusive_owner == tid:
-                state.exclusive_depth += 1
-                reentered_exclusive = True
-            elif not exclusive and tid in state.readers:
-                state.readers[tid] += 1
-            elif exclusive:
-                while state.acquiring or state.exclusive_owner is not None or state.readers:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise VectorStoreError("another process or thread is using the vector file")
-                    state.cond.wait(timeout=remaining)
-                state.acquiring = True
-                acquired_os_lock = True
-            else:
-                while state.acquiring or state.exclusive_owner is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise VectorStoreError("another process or thread is using the vector file")
-                    state.cond.wait(timeout=remaining)
-                if state.os_mode == "shared":
-                    state.readers[tid] = 1
-                else:
-                    state.acquiring = True
-                    acquired_os_lock = True
-
-        if acquired_os_lock:
-            fd: int | None = None
-            try:
-                if fcntl is not None:
-                    fd = self._acquire_fcntl(exclusive=exclusive, deadline=deadline)
-            except BaseException:
-                with state.cond:
-                    state.acquiring = False
-                    state.cond.notify_all()
-                raise
-            with state.cond:
-                state.acquiring = False
-                state.fd = fd
-                if exclusive:
-                    state.exclusive_owner = tid
-                    state.exclusive_depth = 1
-                    state.os_mode = "exclusive"
-                else:
-                    state.readers[tid] = 1
-                    state.os_mode = "shared"
-                    state.cond.notify_all()
-
+        deadline = time.monotonic() + self._lock_timeout_seconds
+        thread_lock = _thread_lock_for(self._lock_path)
+        if not thread_lock.acquire(timeout=self._lock_timeout_seconds):
+            raise VectorStoreError("another thread is using the vector file")
         try:
-            yield
+            if fcntl is None:
+                yield  # SQLite's own locks do the work, see _connect
+                return
+            fd = self._open_lock_file()
+            try:
+                self._wait_for_lock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH, deadline)
+                yield
+            finally:
+                os.close(fd)  # also releases the lock
         finally:
-            fd_to_close: int | None = None
-            with state.cond:
-                if reentered_exclusive or exclusive:
-                    state.exclusive_depth -= 1
-                    if state.exclusive_depth == 0:
-                        state.exclusive_owner = None
-                        fd_to_close = state.fd
-                        state.fd = None
-                        state.os_mode = None
-                        state.cond.notify_all()
-                else:
-                    count = state.readers.get(tid, 1) - 1
-                    if count <= 0:
-                        state.readers.pop(tid, None)
-                    else:
-                        state.readers[tid] = count
-                    if not state.readers and state.exclusive_owner is None:
-                        fd_to_close = state.fd
-                        state.fd = None
-                        state.os_mode = None
-                        state.cond.notify_all()
+            thread_lock.release()
 
-            if fd_to_close is not None:
-                self._release_fcntl(fd_to_close)
-
-    def _acquire_fcntl(self, *, exclusive: bool, deadline: float) -> int:
-        """Open the lock file and poll ``fcntl.lockf`` until acquired or ``deadline``."""
-        assert fcntl is not None
+    def _open_lock_file(self) -> int:
+        """Open the lock file, creating it if necessary."""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+            return os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o666)
         except OSError as exc:
             raise VectorStoreError(f"cannot open vector lock file: {type(exc).__name__}") from exc
 
-        operation = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
+    @staticmethod
+    def _wait_for_lock(fd: int, kind: int, deadline: float) -> None:
+        """Try to get the lock until ``deadline``."""
         while True:
             try:
-                fcntl.lockf(fd, operation)
-                return fd
+                fcntl.lockf(fd, kind | fcntl.LOCK_NB)
+                return
             except OSError as exc:
+                # Local file systems answer EAGAIN when somebody else has the lock, SMB shares EACCES.
                 if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    self._close_fd_quietly(fd)
                     raise VectorStoreError(f"cannot lock vector file: {type(exc).__name__}") from exc
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self._close_fd_quietly(fd)
-                    raise VectorStoreError("another process is using the vector file") from None
-                time.sleep(min(_LOCK_POLL_SECONDS, remaining))
-
-    def _release_fcntl(self, fd: int) -> None:
-        """Unlock and close the lock file descriptor."""
-        try:
-            if fcntl is not None:
-                fcntl.lockf(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        finally:
-            self._close_fd_quietly(fd)
-
-    @staticmethod
-    def _close_fd_quietly(fd: int) -> None:
-        """Close a file descriptor without raising."""
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise VectorStoreError("another process is using the vector file")
+            time.sleep(min(_LOCK_POLL_SECONDS, remaining))
 
     def _connect(self) -> sqlite3.Connection:
         """Open SQLite using ``nolock=1`` on POSIX (where ``<path>.lock`` guards access)."""
