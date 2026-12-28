@@ -106,7 +106,8 @@ def test_replace_with_swaps_atomically_and_cleans_staging(tmp_path):
     assert not (tmp_path / "diary-vectors.db.rebuild.lock").exists()
 
 
-def test_a_swap_after_a_crash_does_not_apply_the_old_journal_to_the_new_file(tmp_path):
+@pytest.mark.parametrize("crashed", ["target", "staging"])
+def test_a_swap_after_a_crash_repairs_the_file_it_belongs_to(tmp_path, crashed):
     settings = EmbeddingSettings(dimensions=4)
     probe = np.ones(4, dtype=np.float32) / 2.0
     target, staging = VectorStore(tmp_path / "diary-vectors.db"), VectorStore(tmp_path / "diary-vectors.db.rebuild")
@@ -116,20 +117,52 @@ def test_a_swap_after_a_crash_does_not_apply_the_old_journal_to_the_new_file(tmp
         store.publish([(name, "key", [StoredChunk(0, 0, 5, name)])])
 
     # Take a snapshot in the middle of a write, as a killed process would leave it.
-    conn = sqlite3.connect(target.path, isolation_level=None)
+    hurt = target if crashed == "target" else staging
+    journal_path = hurt.path.with_name(hurt.path.name + "-journal")
+    conn = sqlite3.connect(hurt.path, isolation_level=None)
     conn.execute("PRAGMA cache_size = 1")
     conn.execute("BEGIN")
     conn.execute("DELETE FROM document")
     conn.executemany("INSERT INTO vector VALUES (?, ?)", [(f"x{n}", b"0" * 5000) for n in range(200)])
-    half_written, journal = target.path.read_bytes(), (tmp_path / "diary-vectors.db-journal").read_bytes()
+    half_written, journal = hurt.path.read_bytes(), journal_path.read_bytes()
     conn.execute("ROLLBACK")
     conn.close()
-    target.path.write_bytes(half_written)
-    (tmp_path / "diary-vectors.db-journal").write_bytes(journal)
+    hurt.path.write_bytes(half_written)
+    journal_path.write_bytes(journal)
 
     target.replace_with(staging)
     assert target.load(settings.fingerprint()).doc_ids == ["new"]
-    assert not (tmp_path / "diary-vectors.db-journal").exists()
+    assert not journal_path.exists()
+
+
+def test_a_busy_rebuild_file_is_not_thrown_away_but_a_damaged_one_is(tmp_path, monkeypatch):
+    settings = EmbeddingSettings(dimensions=4)
+    staging = VectorStore(tmp_path / "diary-vectors.db.rebuild", lock_timeout_seconds=0.1)
+    staging.initialise(settings.fingerprint(), np.ones(4, dtype=np.float32) / 2.0)
+
+    def busy(_self):
+        raise VectorStoreError("another process is using the vector file")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(VectorStore, "fingerprint", busy)
+        with pytest.raises(VectorStoreError, match="another process"):
+            maintenance._prepare_rebuild_store(staging, settings)
+    assert staging.fingerprint() == settings.fingerprint()
+
+    staging.path.write_bytes(b"this is not a database" * 100)
+    maintenance._prepare_rebuild_store(staging, settings)
+    assert not staging.path.exists()
+
+
+def test_a_rebuild_with_refused_texts_does_not_replace_complete_vectors(env_run, capsys):
+    assert env_run["run_ingest"]() == 0
+    old_revision = env_run["store"].revision()
+    env_run["configure"](chunk_tokens=50)
+    env_run["embedding"].replies = [200, 400, 400]  # the probe works, the first text is refused
+    assert update_vectors.main(["--db", str(env_run["db"]), "--rebuild"]) == 1
+    assert env_run["store"].revision() == old_revision and "old vectors stay" in capsys.readouterr().out
+    assert update_vectors.main(["--db", str(env_run["db"]), "--rebuild"]) == 0
+    assert env_run["store"].fingerprint()["chunk_tokens"] == 50
 
 
 def test_replace_with_missing_source_and_self_noop(tmp_path):
@@ -158,6 +191,11 @@ def test_rebuild_continues_with_same_settings_and_resets_on_changed_settings(env
     staging_store = VectorStore(staging_path)
     already_published = len(staging_store.content_keys())
     assert already_published > 0
+
+    # A second attempt that also fails must not put the unfinished file into use either.
+    env_run["embedding"].replies = [503] * 50
+    assert update_vectors.main(["--db", str(env_run["db"]), "--rebuild"]) == 1
+    assert store.revision() == old_rev
 
     # Continuing with the same settings reuses what is already in the staging file.
     env_run["embedding"].replies = []

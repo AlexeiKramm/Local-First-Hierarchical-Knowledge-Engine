@@ -16,6 +16,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from mcp.types import TextContent
 
 import mcp_server.mcp_server as server
+from diary_search.corpus import load_catalog
 from diary_search.opening import open_item, split_id
 from diary_search.service import SearchService
 from diary_search.store import VectorStore, vectors_path_for
@@ -233,3 +234,42 @@ def test_server_imports_and_runs_without_numpy_or_tokenizers() -> None:
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
+
+
+@pytest.mark.parametrize("damaged", ["{broken", "", "null", "[]", '{"summary": 123}'])
+def test_a_damaged_summary_does_not_stop_searches(monkeypatch, damaged):
+    """One bad row must cost its own summary only."""
+    conn, ids = make_diary(":memory:")
+    try:
+        conn.execute("UPDATE summary SET data_json = ? WHERE level = 'day'", (damaged,))
+        monkeypatch.setattr(server, "_get_db", lambda: conn)
+        monkeypatch.setattr(server, "_unindexed_cache", None)
+        service = SearchService(Path("/nonexistent/diary-vectors.db"), EmbeddingSettings())
+        monkeypatch.setattr(server, "_get_search_service", lambda: service)
+        answer = json.loads(server.search_diary("grandmother"))
+        assert answer["results"][0]["id"] == ids["bread"]
+        assert server.open_entry("day:2024-05-01").startswith("ERROR:")
+    finally:
+        conn.close()
+
+
+def test_the_catalog_is_read_again_only_after_a_change(monkeypatch):
+    """Reading the catalog on every search would cost a second on a network share."""
+    conn, _ = make_diary(":memory:")
+    reads = []
+
+    def counting(connection):
+        reads.append(1)
+        return load_catalog(connection)
+
+    monkeypatch.setattr("diary_search.service.load_catalog", counting)
+    try:
+        service = SearchService(Path("/nonexistent/diary-vectors.db"), EmbeddingSettings())
+        service.search(conn, SearchRequest("ferry"))
+        service.search(conn, SearchRequest("bread"))
+        assert len(reads) == 1
+        add_entry(conn, "2024-08-01", "user", "A new entry.")
+        service.search(conn, SearchRequest("ferry"))
+        assert len(reads) == 2
+    finally:
+        conn.close()

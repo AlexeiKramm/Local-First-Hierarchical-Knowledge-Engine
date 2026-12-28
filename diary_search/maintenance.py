@@ -58,7 +58,10 @@ def _prepare_rebuild_store(staging_store: VectorStore, settings: EmbeddingSettin
 
     try:
         stored_fp = staging_store.fingerprint()
-    except VectorStoreError:
+    except VectorStoreError as exc:
+        # Start over only if the file is damaged. If it is merely busy, another rebuild is at work in it.
+        if type(exc.__cause__) is not sqlite3.DatabaseError:
+            raise
         stored_fp = None
 
     if stored_fp is not None and stored_fp == settings.fingerprint():
@@ -123,7 +126,10 @@ def update_vectors(
     _prepare_rebuild_store(staging_store, settings)
     with closing(_open_diary_readonly(db_path)) as conn:
         report = refresh_vectors(conn, staging_store, settings, embedder, counter, log=log)
-    if staging_store.path.exists():
+    if report.refused:
+        if log is not None:
+            log(f"The server refused {report.refused} texts, so the rebuild is incomplete and the old vectors stay in use.")
+    elif staging_store.path.exists():
         target_store.replace_with(staging_store)
     return report
 

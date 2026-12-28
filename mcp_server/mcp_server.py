@@ -714,7 +714,11 @@ def search_diary(
         )
         response = _get_search_service().search(conn, request)
         if response["searched_by"] != "meaning":
-            index_warning = describe_unindexed(_get_unindexed(conn), SEARCH_SCOPES[level], start, end)
+            try:
+                index_warning = describe_unindexed(_get_unindexed(conn), SEARCH_SCOPES[level], start, end)
+            except sqlite3.Error:
+                # The results are fine; only the check for gaps failed, for example on a damaged summary.
+                index_warning = "Could not check whether the word index is complete."
             if index_warning:
                 # Keep keys ordered consistently with index_warning before note and results.
                 ordered: dict[str, Any] = {

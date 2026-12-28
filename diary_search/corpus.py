@@ -12,7 +12,10 @@ import sqlite3
 
 from diary_search.types import SUMMARY_LEVELS, CatalogItem
 
-_SUMMARY_TEXT = "coalesce(json_extract(data_json, '$.summary'), '')"
+# json_valid: one damaged summary must not make every search fail. It counts as having no text.
+_SUMMARY_TEXT = (
+    "CASE WHEN json_valid(data_json) THEN CAST(coalesce(json_extract(data_json, '$.summary'), '') AS TEXT) ELSE '' END"
+)
 
 
 def load_catalog(conn: sqlite3.Connection) -> list[CatalogItem]:

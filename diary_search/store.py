@@ -634,20 +634,20 @@ class VectorStore:
                 if not other.path.exists():
                     raise VectorStoreError("replacement vector store does not exist")
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                if self._journal_path.exists():
-                    # A writer died. Let SQLite restore the old file, which also removes the journal;
-                    # it would otherwise be applied to the new file.
-                    conn = self._connect()
-                    try:
-                        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
-                    finally:
-                        conn.close()
+                for store in (self, other):
+                    if store._journal_path.exists():
+                        # A writer died. Let SQLite repair the file, which also removes the journal;
+                        # it would otherwise get lost, or be applied to the wrong file.
+                        conn = store._connect()
+                        try:
+                            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                        finally:
+                            conn.close()
                 os.replace(other.path, self.path)
-                for extra in (other._journal_path, other._lock_path):
-                    try:
-                        extra.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                try:
+                    other._lock_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.debug("the lock file of the replacement could not be removed")
         except VectorStoreError:
             raise
         except (sqlite3.Error, OSError) as exc:
