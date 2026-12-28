@@ -23,5 +23,16 @@
     "temperature": 0.3,
     "concurrency": 1,
     "timeout_seconds": 1800
+  },
+  "embedding": {
+    "api_base": "",
+    "model": "Qwen3-Embedding-0.6B-Q8",
+    "api_key": "",
+    "tokenizer_file": "data/models/qwen3-embedding-0.6b-tokenizer.json",
+    "dimensions": 1024,
+    "chunk_tokens": 512,
+    "overlap_tokens": 61,
+    "query_timeout_seconds": 60,
+    "ingest_timeout_seconds": 600
   }
 }

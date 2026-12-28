@@ -16,7 +16,7 @@ What a run does:
     3. Add new entries to the database, skipping what is already there.
     4. Create missing summaries and redo those whose source changed, together with
        the week, month and year above them.
-    5. Bring the search index up to date.
+    5. Bring the search index and (if configured) search-by-meaning vectors up to date.
 
 It is safe to interrupt and to repeat: the next run carries on where this one ended.
 Settings come from config/ingest_config.json, then .env, then the command line.
@@ -56,6 +56,8 @@ from diary_ingestor.assembler import Assembler  # noqa: E402
 from diary_ingestor.llm_client import LLMClient as IngestorLLMClient  # noqa: E402
 from diary_ingestor.parsers import gemini_parser, old_diary_parser, owui_parser  # noqa: E402
 from diary_ingestor.progress_store import ProgressStore  # noqa: E402
+from diary_search.settings import load_embedding_settings
+from diary_search.types import SemanticSearchError
 from mcp_server.db import DatabaseError, get_db_connection, init_db  # noqa: E402
 
 # ── Paths (set_data_dir changes them together) ─────────────────────────────
@@ -170,6 +172,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Print what would be done without writing anything.")
     p.add_argument("--skip-analysis", action="store_true",
                    help="Stop after adding entries, without summarising.")
+    p.add_argument("--skip-embedding", action="store_true",
+                   help="Skip updating search-by-meaning vectors.")
     p.add_argument("--refresh-stale", action="store_true",
                    help="Also redo older summaries that miss entries or text. See --status for how many.")
     p.add_argument("--rescan-diary", action="store_true",
@@ -376,6 +380,41 @@ def update_search_index(problems: list[str]) -> None:
         problems.append(f"search index not updated, new text cannot be searched yet: {exc}")
 
 
+# ── Step 5: Search by meaning ──────────────────────────────────────────────
+
+def update_embedding_vectors() -> None:
+    """Bring search-by-meaning vectors up to date.
+
+    Failures never change the exit code of ``auto_ingest.py``; they are reported in one line
+    so the next run continues. ``KeyboardInterrupt`` passes through.
+    """
+    try:
+        emb_settings = load_embedding_settings(CONFIG_FILE, None, os.environ)
+    except ValueError as exc:
+        log("=== 5. SEARCH BY MEANING ===")
+        log(f"  ✗ Vectors are not up to date ({exc}); the next run continues.")
+        return
+
+    if not emb_settings.enabled:
+        return
+
+    log("=== 5. SEARCH BY MEANING ===")
+    try:
+        # Imported lazily so auto_ingest.py still works without numpy when embedding is off.
+        from diary_search import maintenance
+
+        report = maintenance.update_vectors(DIARY_DB, emb_settings, ROOT, log=lambda msg: log(f"  {msg}"))
+    except (SemanticSearchError, ValueError) as exc:
+        log(f"  ✗ Vectors are not up to date ({exc}); the next run continues.")
+    except Exception as exc:  # noqa: BLE001 - show type only so unexpected messages never leak diary text
+        log(f"  ✗ Vectors are not up to date ({type(exc).__name__}); the next run continues.")
+    else:
+        if report.added or report.removed or report.refused or report.chunks_embedded:
+            log(f"  ✓ Vectors updated: {maintenance.format_refresh_report(report)}")
+        else:
+            log("  ✓ All vectors are up to date.")
+
+
 # ── Status ─────────────────────────────────────────────────────────────────
 
 def show_status(client: AnalyzerLLMClient, settings: dict) -> None:
@@ -404,6 +443,20 @@ def show_status(client: AnalyzerLLMClient, settings: dict) -> None:
             log("  Older summaries that miss entries or text: "
                 + ", ".join(f"{n} {level}" for level, n in extra.items() if n)
                 + ". Redo them with --refresh-stale.")
+
+    try:
+        emb_settings = load_embedding_settings(CONFIG_FILE, None, os.environ)
+    except ValueError as exc:
+        log(f"  Search by meaning: invalid settings ({exc})")
+    else:
+        if emb_settings.enabled:
+            try:
+                from diary_search import maintenance
+
+                with_vectors, total = maintenance.count_vectors(DIARY_DB, emb_settings)
+                log(f"  Search by meaning: {with_vectors} of {total} entries and summaries have vectors")
+            except SemanticSearchError as exc:
+                log(f"  Search by meaning: unavailable ({exc})")
 
 
 # ── Main ───────────────────────────────────────────────────────────────────
@@ -471,6 +524,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         # Also after Ctrl+C or a crash: what was stored should be searchable.
         update_search_index(problems)
+
+    if not args.skip_embedding and DIARY_DB.exists():
+        update_embedding_vectors()
 
     if problems:
         log(f"⚠ Finished with {len(problems)} problem(s). Run again to retry:")
